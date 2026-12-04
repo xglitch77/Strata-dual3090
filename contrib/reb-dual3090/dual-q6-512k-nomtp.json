@@ -1,0 +1,36 @@
+{
+    "exe":  "C:/strata/bld-split/src/split/strata-split-2.exe",
+    "args":  [
+                 "--native",
+                 "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+                 "--mtp",
+                 "C:/strata/models/mtp-rt-sfnx",
+                 "--draft-vocab",
+                 "C:/strata/models/mtp-rt-sfnx/draft_vocab.bin",
+                 "--max-context",
+                 "524288",
+                 "--spec",
+                 "4",
+                 "--conversation-cache-mib",
+                 "2048",
+                 "--batch",
+                 "1"
+             ],
+    "env":  {
+                "FNX_MTP_EXPERTS":  "q4_0",
+                "FNX_EXPERT_PROFILE":  "C:/strata/models/split-expert-routes-40x256-uniform.bin",
+                "FNX_ARENA":  "0",
+                "FNX_EXPERT_RAM_GIB":  "off",
+                "FNX_SPECULATE":  "0"
+            },
+    "cwd":  "C:/strata/runs",
+    "model_name":  "qwen4-35b-a3b-q6kxl-dual3090-512k",
+    "log":  "C:/strata/runs/dual-q6-nomtp.log",
+    "host":  "127.0.0.1",
+    "port":  8090,
+    "tokenizer":  "C:/strata/models/tokenizer-qwen4-dual",
+    "gpu":  [
+                0,
+                1
+            ]
+}

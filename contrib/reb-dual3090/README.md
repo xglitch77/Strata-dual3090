@@ -1,0 +1,13 @@
+﻿# reb-dual3090: Qwen4-35B-A3B UD-Q6_K_XL, 512K context, all-cards tensor split on 2x RTX 3090 (Windows)
+
+Engine: `strata-split-2` (the sFNX all-cards split engine) ported to Qwen4-35B-A3B shapes (`-DSTRATA_SPLIT_Q4=ON`), Windows/MSVC/CUDA 13.3, sm_86.
+
+- Every layer on both cards: recurrent/attention heads, each expert's FF (512 -> 256 a card), and the vocab split; KV cache split by position.
+- Two sums a layer exchanged through page-locked host memory (no P2P/NVLink on GeForce).
+- Native Q6_K routed experts (decode gate|up/down, prefill vec + tensor-core MMA tile), K-quant column slices on whole blocks.
+- Unsloth merged tensors (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) read as zero-copy row views; BF16/F16 PLE tensors converted at load.
+- MTP drafter: tools/mtp_rt_sfnx.py converts the Unsloth MTP GGUF to the split engine's draft-layer folder (q4_0 experts).
+
+Files: launch scripts (Start/Stop-StrataDual.ps1), run configs, bench/quality scripts, build scripts, the edit scripts (patch5-8.py; patch1-4 are folded into the commit),
+chat_template.jinja (maps reasoning_effort medium->high, minimal->low, none->off so OpenAI-style clients such as Hermes work).
+Env for the run: FNX_MTP_EXPERTS=q4_0 FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off FNX_EXPERT_PROFILE=<20480 x u32 tallies>.

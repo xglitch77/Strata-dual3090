@@ -277,6 +277,18 @@ struct Up {
     // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
     // the whole tensor must match, so extra rows fail too (the window never reads them)
     float* f32(const Tensor& t, size_t n) {
+        if (t.type == T_F16 || t.type == T_BF16) {   // reb-dual3090: Unsloth's Qwen4 keeps ple_conv1d in F16
+            const size_t cnt = (size_t) t.nbytes / 2;
+            if (cnt != n)
+                throw std::runtime_error(t.name + " holds " + std::to_string(cnt) + " values, not the " + std::to_string(n) + " the window reads it at");
+            std::vector<float> h(cnt);
+            const uint16_t* s = (const uint16_t*) t.data;
+            for (size_t i = 0; i < cnt; ++i) {
+                if (t.type == T_F16) h[i] = f16_to_f32(s[i]);
+                else { const uint32_t u = (uint32_t) s[i] << 16; std::memcpy(&h[i], &u, 4); }
+            }
+            return put<float>(h.data(), h.size() * 4);
+        }
         if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
         if (t.nbytes != n * 4)
             throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
@@ -435,6 +447,24 @@ struct Up {
     }
     // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
     DW dense(DW w) {
+        if ((w.type == T_BF16 || w.type == T_F16) && w.n_in % 32 == 0) {
+            // reb-dual3090: Unsloth's Qwen4 keeps ple_key / ple_value in BF16; the prompt path reads dense matrices only in the
+            // split Q8_0 layout, so they become int8 + f16 scales per 32 values (ggml's Q8_0 rounding), as q8split_bf16
+            const size_t n = (size_t) w.n_out * w.n_in, bytes = n * 2;
+            std::vector<uint16_t> h(n);
+            ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "dense: download");
+            if (store) store->free_dev(c.dev, w.p, bytes);
+            else ck(cudaFree(w.p), "dense: free");
+            if (track) track->erase(std::remove(track->begin(), track->end(), (void*) w.p), track->end());
+            c.bytes -= bytes;
+            if (w.type == T_F16)
+                for (auto& v : h) { const float f = f16_to_f32(v); uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t) ((u + 0x7FFF + ((u >> 16) & 1)) >> 16); }
+            w.p = nullptr;
+            w.type = T_Q8_0;
+            w.row_bytes = (size_t) w.n_in / 32 * 34;
+            w.s = q8split_bf16(h.data(), n);
+            return w;
+        }
         if (w.type != T_Q8_0) return w;
         const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
         std::vector<uint8_t> h(bytes);
@@ -564,8 +594,23 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
-    DW cols(const Tensor& t, const std::vector<int>& blocks) {
-        const TypeInfo ti = block32(t);
+    DW cols(const Tensor& t, const std::vector<int>& blocks_in) {
+        // reb-dual3090: 256-value blocks when the 32-value block list is whole aligned blocks
+        std::vector<int> blocks = blocks_in;
+        const TypeInfo tw = type_info(t.type);
+        if (tw.block != 32 && tw.block % 32 == 0) {
+            const int k = tw.block / 32;
+            if (blocks.size() % k) throw std::runtime_error(t.name + ": a column slice of " + std::to_string(blocks.size() * 32) + " values is not whole blocks");
+            std::vector<int> v;
+            for (size_t i = 0; i < blocks.size(); i += k) {
+                if (blocks[i] % k) throw std::runtime_error(t.name + ": a column slice not on " + std::to_string(tw.block) + "-value blocks");
+                for (int j = 1; j < k; ++j)
+                    if (blocks[i + j] != blocks[i] + j) throw std::runtime_error(t.name + ": a column slice not on whole blocks");
+                v.push_back(blocks[i] / k);
+            }
+            blocks = v;
+        }
+        const TypeInfo ti = tw.block % 32 == 0 && tw.block != 32 ? tw : block32(t);
         DW w;
         w.type = t.type;
         w.n_in = (int) blocks.size() * ti.block;
@@ -636,7 +681,17 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = block32(t);
+        // reb-dual3090: a K-quant (256-value blocks, Q6_K) sliced where the card's 32-value range is whole blocks
+        // (Qwen4's FF 512 on 2 cards: 256 each) takes those blocks as they are
+        const TypeInfo tw = type_info(t.type);
+        if (tw.block != 32 && tw.block % 32 == 0) {
+            const int k = tw.block / 32;
+            if (b0 % k || b1 % k)
+                throw std::runtime_error(t.name + ": the card's columns [" + std::to_string(b0 * 32) + ", " + std::to_string(b1 * 32) + ") are not whole " +
+                                         std::to_string(tw.block) + "-value blocks");
+            b0 /= k, b1 /= k;
+        }
+        const TypeInfo ti = tw.block % 32 == 0 && tw.block != 32 ? tw : block32(t);
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -995,7 +1050,7 @@ struct MtpFiles {
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
-#if !FNX_27B
+#if !FNX_27B && !FNX_Q4
         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -1282,7 +1337,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q6_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
@@ -1318,14 +1373,16 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+    // Qwen4-35B-A3B's file counts its in-file draft block (blk.NL, nextn) in block_count; Flash-Next's does not
+    const int64_t bc = g.i(p + "block_count"), nextn = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+    if ((bc != NL && bc != NL + nextn) || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+        throw std::runtime_error(FNX_Q4 ? "fnx: this GGUF's geometry is not Qwen4-35B-A3B's (FNX_Q4 build)" : "fnx: this GGUF's geometry is not Flash-Next's");
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -1652,7 +1709,7 @@ void card_fields(CardW& c, F f) {
     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
-#if !FNX_27B   // the 27B has no holder (plain loads only)
+#if !FNX_27B && !FNX_Q4   // the 27B has no holder (plain loads only); Qwen4: same fields, other array sizes
 static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory

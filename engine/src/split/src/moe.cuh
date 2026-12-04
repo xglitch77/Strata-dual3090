@@ -246,6 +246,14 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
 #pragma unroll
             for (int i = 0; i < qi / vdr; ++i) s += vdot<type>(wrow, y + kbx * (qk / QK8_1), kbx, vdr * i);
         }
+    } else if constexpr (qk % U == 0 && (qi / vdr) % (qk / U) == 0) {
+        // reb-dual3090: a block wider than the unit (Q6_K's 256 under DN_U = 32). The block's qi / vdr vdot calls are
+        // dealt to its qk / U units; the calls of all units add up to the block's dot (each call reads the q8_1 blocks
+        // its own iqs names), so the row sum over units is unchanged.
+        constexpr int upb = qk / U, cpu = (qi / vdr) / upb;
+        const int kbx = u / upb, c0 = (u % upb) * cpu;
+#pragma unroll
+        for (int i = 0; i < cpu; ++i) s += vdot<type>(wrow, y + kbx * (qk / QK8_1), kbx, vdr * (c0 + i));
     } else {
         __trap();   // a type whose blocks are wider than the unit: the launcher refuses it
     }
@@ -345,7 +353,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
 }
 
 template <GgmlType type> constexpr int per_block_of() { return qtraits<type>::qi / vdr_of<type>(); }
-template <GgmlType type> constexpr bool unit_ok(int U) { return U % qtraits<type>::qk == 0; }
+template <GgmlType type> constexpr bool unit_ok(int U) { return U % qtraits<type>::qk == 0 || (qtraits<type>::qk % U == 0 && (qtraits<type>::qi / vdr_of<type>()) % (qtraits<type>::qk / U) == 0); }
 
 // lanes per row: enough to keep every block of a row busy (as mmvq picks them)
 template <GgmlType TA> int moe_g(int ncols) {

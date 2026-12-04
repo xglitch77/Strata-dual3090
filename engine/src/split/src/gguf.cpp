@@ -129,7 +129,53 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
+    split_merged_views();
     convert_small_tensors();
+}
+
+// reb-dual3090: Unsloth's Qwen4-35B-A3B GGUFs are llama.cpp's layout, with merged tensors (src/models/qwen4exp.cpp create_merged):
+// attn_qkv_gate = qkv | gate, ssm_beta_alpha = beta | alpha, hc_{attn,ffn}_down_inject = down | inject, split along ne1 (rows).
+// Every quant type blocks along ne0, so each part is a run of whole rows of the parent: a view into the same mapping (and the
+// same file range for the Stager), the same bytes tools/qwen4_split_gguf.py would write, without the 30 GB copy.
+void Gguf::split_merged_views() {
+    auto geti = [&](const std::string& k, int64_t dflt) { auto it = ints_.find(k); return it == ints_.end() ? dflt : it->second; };
+    const std::string p = "qwen4exp.";
+    const int64_t state = geti(p + "ssm.state_size", 0), groups = geti(p + "ssm.group_count", 0), inner = geti(p + "ssm.inner_size", 0);
+    const int64_t lr = geti(p + "hyper_connection.low_rank", 0), hc = geti(p + "hyper_connection.count", 0);
+    std::vector<Tensor> add;
+    auto view = [&](const Tensor& t, const std::string& name, int64_t r0, int64_t r1) {
+        if (t.n_dims != 2 || r1 > t.ne[1] || r0 >= r1)
+            throw std::runtime_error("gguf: cannot slice rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") of " + t.name);
+        Tensor v = t;
+        v.name = name;
+        v.ne[1] = r1 - r0;
+        const size_t rb = t.row_bytes();
+        v.data = t.data + (size_t) r0 * rb;
+        v.nbytes = (size_t) (r1 - r0) * rb;
+        v.offset = t.offset + (uint64_t) r0 * rb;
+        add.push_back(v);
+    };
+    auto ends = [](const std::string& s, const std::string& e) { return s.size() >= e.size() && s.compare(s.size() - e.size(), e.size(), e) == 0; };
+    int n = 0;
+    for (const auto& [name, t] : tensors_) {
+        const std::string b = name.substr(0, name.rfind('.', name.size() - 8) + 1);   // "blk.N."
+        if (ends(name, ".attn_qkv_gate.weight")) {
+            const int64_t qkv = 2 * state * groups + inner;
+            if (t.ne[1] != qkv + inner) throw std::runtime_error("gguf: " + name + " is not qkv | gate rows");
+            view(t, b + "attn_qkv.weight", 0, qkv), view(t, b + "attn_gate.weight", qkv, qkv + inner), ++n;
+        } else if (ends(name, ".ssm_beta_alpha.weight")) {
+            const int64_t bw = inner / state;
+            if (t.ne[1] != 2 * bw) throw std::runtime_error("gguf: " + name + " is not beta | alpha rows");
+            view(t, b + "ssm_beta.weight", 0, bw), view(t, b + "ssm_alpha.weight", bw, 2 * bw), ++n;
+        } else if (ends(name, ".hc_attn_down_inject.weight") || ends(name, ".hc_ffn_down_inject.weight")) {
+            const std::string k = ends(name, ".hc_attn_down_inject.weight") ? "hc_attn_" : "hc_ffn_";
+            if (t.ne[1] != lr + hc) throw std::runtime_error("gguf: " + name + " is not down | inject rows");
+            view(t, b + k + "down.weight", 0, lr), view(t, b + k + "inject.weight", lr, lr + hc), ++n;
+        }
+    }
+    for (Tensor& v : add)
+        if (!tensors_.count(v.name)) tensors_.emplace(v.name, std::move(v));
+    if (n) std::fprintf(stderr, "gguf: %d merged tensors read as %zu row-slice views (llama.cpp's qwen4exp layout)\n", n, add.size());
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
@@ -316,6 +362,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         offs.push_back(c.get<uint64_t>());
         ts.push_back(t);
     }
+#ifdef _MSC_VER   // reb-dual3090: MSVC has no __builtin_*_overflow
+    auto __builtin_mul_overflow = [](uint64_t x, uint64_t y, uint64_t* r) { *r = x * y; return x != 0 && *r / x != y; };
+    auto __builtin_add_overflow = [](uint64_t x, uint64_t y, uint64_t* r) { *r = x + y; return *r < x; };
+#endif
     const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
     for (size_t i = 0; i < ts.size(); ++i) {
         Tensor& t = ts[i];

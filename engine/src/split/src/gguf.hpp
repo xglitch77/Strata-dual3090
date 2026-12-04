@@ -98,6 +98,7 @@ private:
     bool iq_experts_ = false;
     void load_shard(const std::string& path, bool meta);
     void convert_small_tensors();
+    void split_merged_views();   // reb-dual3090: llama.cpp's merged qwen4exp tensors as row-slice views (no copy)
 };
 
 // Reads groups of tensors (a layer's, say) into host buffers ahead of the threads that slice them, in the order they

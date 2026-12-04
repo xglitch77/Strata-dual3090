@@ -3598,6 +3598,12 @@ class Vision:
         if source.startswith(("http://", "https://")):
             return Vision.download(source)
         path = source[7:] if source.startswith("file://") else source
+        if source.startswith("file://"):
+            # reb-dual3090: file:///C:/x.png (pathlib's as_uri(), Hermes) arrives as "/C:/x.png", and %20 etc. are URL escapes
+            from urllib.parse import unquote
+            path = unquote(path)
+            if re.match(r"^/[A-Za-z]:[/\\]", path):
+                path = path[1:]
         # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
         # a drive, is a client's spelling of file:///C:/x.png)
         host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""

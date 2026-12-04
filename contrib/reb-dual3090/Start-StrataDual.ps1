@@ -12,7 +12,7 @@ foreach ($line in $free) { $i, $u = $line -split ',\s*'; if (($i -eq '1' -and [i
     Write-Host "GPU $i already has $u MiB in use (LM Studio model loaded?). Unload it first, then run this again." -ForegroundColor Yellow; Read-Host 'Press Enter to close'; exit 1 } }
 $env:CUDA_VISIBLE_DEVICES = '0,1'
 $p = Start-Process -FilePath "$root\venv\Scripts\python.exe" -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-     -ArgumentList 'src\terminal\serve\server.py','--engine','strata','--config','runs\dual-q6-512k.json','--port','8090','--no-api-key' `
+     -ArgumentList 'src\terminal\serve\server.py','--engine','strata','--config','runs\dual-q6-512k-vision.json','--port','8090','--no-api-key' `
      -RedirectStandardOutput "$root\runs\dual-server.out" -RedirectStandardError "$root\runs\dual-server.err"
 Set-Content -Path $pidFile -Value $p.Id
 Write-Host "Starting (server pid $($p.Id)); loading ~30 GB of weights onto both 3090s, about 1-3 minutes ..."
@@ -22,6 +22,7 @@ while (-not (Test-Up)) {
     if (((Get-Date) - $t0).TotalMinutes -gt 15) { Write-Host 'Not ready after 15 minutes; stopping it.' -ForegroundColor Red; & "$root\launch\Stop-StrataDual.ps1" -Quiet; Read-Host 'Press Enter to close'; exit 1 }
     Start-Sleep 3
 }
-Write-Host ("Ready after {0:N0} s: http://127.0.0.1:8090/v1  (model qwen4-35b-a3b-q6kxl-dual3090-512k)" -f ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
+Write-Host ("Ready after {0:N0} s: http://127.0.0.1:8090/v1  (model qwen4-35b-a3b-q6kxl-dual3090-512k, images on via CPU vision)" -f ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
 Write-Host 'Chat UI: http://127.0.0.1:8090/   Stop it with the "Stop Strata Dual-3090" shortcut.'
 Start-Sleep 8
+

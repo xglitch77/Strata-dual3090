@@ -1,0 +1,1 @@
+The quarterly maintenance window for the Halcyon data center begins on March 14 at 02:00 UTC and ends at 05:30 UTC. During this period, storage cluster B-7 will be upgraded to firmware 4.12.3, and 18 compute nodes will be rebooted in two waves. Contact the on-call engineer, Priya Ramanathan, at extension 4471 if any service remains degraded after 06:00 UTC.

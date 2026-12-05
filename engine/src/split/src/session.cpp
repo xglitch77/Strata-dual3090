@@ -6,6 +6,7 @@
 #include <random>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -25,7 +26,10 @@ constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
 constexpr size_t ROOT_STEP = 4096;
 // a live conversation cut back by at least this many tokens is parked first, however much the new prompt shares
 constexpr size_t DROP_PARK_MIN = 2048;
-constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
+// checkpoints kept per conversation: the newest and the oldest always, the rest thinned evenly (Session::checkpoint), so a
+// prompt that changes a message deep in a long agent turn (a client that trims old screenshots or reasoning when the next
+// user message comes) still starts near the change instead of reading the whole conversation again
+constexpr size_t MAX_CKPTS = 12;
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -293,7 +297,18 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 
 void Session::checkpoint(Conv& c) {
     c.ckpts.push_back(e_.save_state(false));
-    while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
+    // over the limit: drop the inner checkpoint whose neighbours are closest together (the checkpoints are in order)
+    while (c.ckpts.size() > MAX_CKPTS) {
+        size_t drop = 1, gap = SIZE_MAX;
+        for (size_t i = 1; i + 1 < c.ckpts.size(); ++i) {
+            const size_t g = c.ckpts[i + 1]->tokens.size() - c.ckpts[i - 1]->tokens.size();
+            if (g < gap) {
+                gap = g;
+                drop = i;
+            }
+        }
+        c.ckpts.erase(c.ckpts.begin() + (std::ptrdiff_t) drop);
+    }
 }
 
 size_t Session::bytes_held() const {

@@ -69,12 +69,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
+    // REB 1M: int8 rows get exactly the context's pages (no f16-bytes ratio), so --max-context sets the pool and 1M fits
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
-        double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
-        ctx_pages = (int) (ctx_pages * ratio);
-    }
     int n_pages = ctx_pages + extra_pages;
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)

@@ -18,7 +18,6 @@
              ],
     "env":  {
                 "FNX_MTP_EXPERTS":  "q4_0",
-                "FNX_EXPERT_PROFILE":  "C:/strata/models/split-expert-routes-40x256-uniform.bin",
                 "FNX_ARENA":  "0",
                 "FNX_EXPERT_RAM_GIB":  "off"
             },

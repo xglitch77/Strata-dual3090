@@ -1,6 +1,6 @@
 ﻿# Start Strata dual-3090 (Qwen4-35B-A3B UD-Q6_K_XL, 512K context, all-cards tensor split) on http://127.0.0.1:8090/v1
 $ErrorActionPreference = 'Stop'
-$root = 'C:\strata'
+$root = if ($env:STRATA_ROOT) { $env:STRATA_ROOT } else { 'C:\strata' }
 $pidFile = "$root\runs\dual.pid"
 $url = 'http://127.0.0.1:8090/v1/models'
 $Host.UI.RawUI.WindowTitle = 'Strata dual-3090 (port 8090)'

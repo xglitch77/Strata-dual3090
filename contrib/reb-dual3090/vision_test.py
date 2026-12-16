@@ -1,7 +1,7 @@
 """reb-dual3090 vision tests: python vision_test.py PORT NAME"""
-import json, sys, time, base64, urllib.request, pathlib
+import json, os, sys, time, base64, urllib.request, pathlib
 PORT = int(sys.argv[1]); URL = f"http://127.0.0.1:{PORT}/v1/chat/completions"
-D = pathlib.Path(r"C:\strata\vision-test")
+D = pathlib.Path(os.environ.get("STRATA_ROOT", r"C:\strata")) / "vision-test"
 def b64(p): return "data:image/" + ("png" if p.endswith("png") else "jpeg") + ";base64," + base64.b64encode((D / p).read_bytes()).decode()
 def fileurl(p): return (D / p).resolve().as_uri()
 def run(content, mt=600, tools=None, model="local", effort="off", stream=True):

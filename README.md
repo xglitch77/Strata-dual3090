@@ -130,6 +130,7 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 - A code fence glued to `</think>` ends the thinking block, which fixes empty answers. *(Niko1221, cherry-picked from upstream.)*
 - A prefix the chat template won't render on its own no longer refuses the request. *(Niko1221, cherry-picked from upstream.)*
 - The chat template maps OpenAI-style `reasoning_effort` values onto the model's own levels: medium→high, minimal→low, none→off.
+- Qwen4 long-context thinking-block loop detection and `"wrap"` mode are included, ported from upstream PRs #8215, #9411, and #9103. The 1M config sets `"reasoning_loop_recovery": "wrap"` (the other dual Qwen4 templates in `contrib/reb-dual3090/` do too). A detected loop is closed with a short wrap-up on the same KV prefix, and the answer continues from there. Thinking that does not repeat is not cut.
 
 ---
 

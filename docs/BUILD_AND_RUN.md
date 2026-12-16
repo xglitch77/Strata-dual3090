@@ -175,12 +175,14 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
               "mmproj": "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf",
               "model": "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
               "max_tokens": 4096, "min_tokens": 1024, "threads": 16 },
-  "reasoning_effort": "medium"
+  "reasoning_effort": "medium",
+  "reasoning_loop_recovery": "wrap"
 }
 ```
 
 - `vision.threads`: set it to your CPU's logical core count (16 on the i9-11900KF).
 - `reasoning_effort`: the default thinking level when a client doesn't send one.
+- `reasoning_loop_recovery`: `"wrap"` is set in this 1M config, and in the other dual Qwen4 templates in `contrib/reb-dual3090/`. Qwen4 long-context thinking-block loop detection and this mode are included, ported from upstream PRs #8215, #9411, and #9103. When the thinking repeats whole passages, the server closes it with a short wrap-up on the same KV prefix and lets the answer continue. Thinking that does not repeat is not cut.
 
 ### Start / stop
 

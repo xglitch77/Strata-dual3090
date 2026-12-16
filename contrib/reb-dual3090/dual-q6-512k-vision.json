@@ -36,5 +36,6 @@
                    "exe":  "C:/strata/bld-vision/bin/strata-vision.exe",
                    "mmproj":  "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf",
                    "model":  "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
-               }
+               },
+    "reasoning_loop_recovery":  "wrap"
 }

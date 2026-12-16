@@ -30,5 +30,6 @@
     "gpu":  [
                 0,
                 1
-            ]
+            ],
+    "reasoning_loop_recovery":  "wrap"
 }

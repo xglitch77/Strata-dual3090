@@ -208,6 +208,7 @@ public:
         ~SeqState();
     };
     std::shared_ptr<SeqState> save_state(bool kv);
+    size_t state_bytes(bool kv);   // REB review: the host bytes save_state(kv) would take now (no copy)
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

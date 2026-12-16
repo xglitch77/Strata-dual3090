@@ -612,6 +612,17 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     return s;
 }
 
+size_t Engine::state_bytes(bool kv) {
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("state_bytes: a window is not committed");
+    if (kv) ensure_pages(pos_);   // as save_state does first
+    const unsigned half = (tag_ + 1u) & 1u;
+    size_t t = 0;
+    for (int c = 0; c < NCARD; ++c)
+        for (const auto& p : state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages))
+            t += (p.second + 4095) / 4096 * 4096;
+    return t;
+}
+
 void Engine::load_state(const SeqState& s) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("load_state: a window is not committed");
     if ((int) s.tokens.size() + 1 > max_ctx_) throw std::runtime_error("load_state: the state does not fit the context");

@@ -198,9 +198,11 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (caching) park_live_();
     };
     if (from_parked > from_live) {
-        park_live();
+        // REB review: the conversation to bring back leaves the list first, so parking the live one (which now makes
+        // room before it copies) can never evict it
         Conv c = std::move(cache_->parked[(size_t) best_parked]);
         cache_->parked.erase(cache_->parked.begin() + best_parked);
+        park_live();
         const auto t_load = std::chrono::steady_clock::now();
         try {
             e_.load_state(*c.kv);
@@ -327,6 +329,10 @@ void Session::park_live_() {
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
         if (p.kv->tokens == hist) return;
+    // REB review: make room first. Before, the copy was made and the budget enforced only after the prompt was read,
+    // so host memory held the old conversations plus this one (at 1M: two ~14 GB states, 28.4 GB with a 16 GiB budget,
+    // on a 64 GB PC that also holds the 20.8 GiB word tables) and the park ran into paging (6.5 s instead of 1.7 s)
+    evict(e_.state_bytes(true));
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);

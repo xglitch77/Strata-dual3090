@@ -345,4 +345,302 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     }
 }
 
+
+#if !FNX_HIP
+// ---- REB review (Dec 16, 2026): the same QSA picks, faster on long contexts ----
+// k_idx_score and k_idx_select above are what the engine always ran; FNX_QSA_V1=1 keeps them. These give the same
+// scores bit for bit and the same cells in the same order:
+//  - k_idx_score_rows: one thread per block for ALL the window's rows. It reads the block's pooled key once (k_idx_score
+//    reads it once per row: a verify window of 5 rows read every pooled key 5 times, 64 MiB a layer at 1M) and adds each
+//    row's products in k_idx_score's exact order. Rows of other lanes (another page table) read their own key.
+//  - k_idx_select_v2: the same radix select and tie rule, but every pass reads the row with 16-byte loads, 4 in flight a
+//    thread (k_idx_select had one 4-byte load in flight a thread: a pass over a 1 MiB row of scores took ~0.15 ms, latency
+//    bound, on the one SM a row gets), and the final passes go warp by warp over contiguous segments, coalesced, instead
+//    of a thread per contiguous chunk. When the ties at the threshold are all taken (the usual case) one pass is skipped.
+template <int TMAX>
+__global__ void __launch_bounds__(256) k_idx_score_rows(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                        float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr, int T) {
+    __shared__ float qs[TMAX * QSA_HEADS * QSA_DIM];
+    __shared__ int nv_s[TMAX];
+    __shared__ int nv_max_s;
+    const int tid = threadIdx.x;
+    if (tid == 0) nv_max_s = 0;
+    __syncthreads();
+    if (tid < T) {
+        const int nv = (row_pos(lr, pos0p, tid) + 1) / QSA_POOL;
+        nv_s[tid] = nv;
+        if (nv > QSA_TOP) atomicMax(&nv_max_s, nv);
+    }
+    __syncthreads();
+    const int j0 = blockIdx.x * blockDim.x;
+    if (j0 >= nv_max_s) return;   // no row scores this block's keys (rows with QSA_TOP or fewer blocks are dense)
+    for (int k = tid; k < T * QSA_HEADS * QSA_DIM; k += blockDim.x)
+        if (nv_s[k / (QSA_HEADS * QSA_DIM)] > QSA_TOP) qs[k] = q[k];
+    __syncthreads();
+    const int j = j0 + tid;
+    const float w = rsqrtf((float) QSA_DIM);
+    const int* cur = nullptr;
+    uint4 kr[QSA_DIM / 8];
+    for (int t = 0; t < T; ++t) {
+        const int nv = nv_s[t];
+        if (nv <= QSA_TOP || j >= nv) continue;
+        const KvPages gt = row_pages(g, lr, t);
+        if (gt.pt != cur || !cur) {
+            const uint4* src = reinterpret_cast<const uint4*>(pooled + kvp_block(gt, j));
+#pragma unroll
+            for (int c = 0; c < QSA_DIM / 8; ++c) kr[c] = src[c];
+            cur = gt.pt;
+        }
+        const float* qt = qs + t * QSA_HEADS * QSA_DIM;
+        float d[QSA_HEADS] = {};
+#pragma unroll
+        for (int c = 0; c < QSA_DIM / 8; ++c) {
+            const uint4 u = kr[c];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 kv = __half22float2(h2[k]);
+                const int dim = c * 8 + 2 * k;
+#pragma unroll
+                for (int h = 0; h < QSA_HEADS; ++h) d[h] = fmaf(qt[h * QSA_DIM + dim], kv.x, fmaf(qt[h * QSA_DIM + dim + 1], kv.y, d[h]));
+            }
+        }
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(d[h], 0.f) * w;
+        scores[(size_t) t * max_pools + j] = s;
+    }
+}
+
+__device__ __forceinline__ int qsel_wsum(int v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ int qsel_wscan_ex(int v, int lane) {   // exclusive prefix over the warp's lanes
+    int inc = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += u;
+    }
+    return inc - v;
+}
+// keys [i, i + 4) of the row: one 16-byte load when they are all inside it (and the row is 16-byte aligned), else one
+// by one; keys past nv read as 0 and are marked out (ok bit m: key i + m is in)
+__device__ __forceinline__ uint4 qsel_load4(const unsigned* key, int i, int nv, bool vec, unsigned& ok) {
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (vec && i + 3 < nv) {
+        v = __ldg(reinterpret_cast<const uint4*>(key + i));
+        ok = 15u;
+        return v;
+    }
+    ok = 0u;
+    if (i < nv) v.x = __ldg(key + i), ok |= 1u;
+    if (i + 1 < nv) v.y = __ldg(key + i + 1), ok |= 2u;
+    if (i + 2 < nv) v.z = __ldg(key + i + 2), ok |= 4u;
+    if (i + 3 < nv) v.w = __ldg(key + i + 3), ok |= 8u;
+    return v;
+}
+__device__ __forceinline__ unsigned qsel_at(const uint4& v, int m) { return m == 0 ? v.x : m == 1 ? v.y : m == 2 ? v.z : v.w; }
+
+constexpr int QSEL_U = 4;   // 16-byte loads in flight a thread
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* __restrict__ scores, int* __restrict__ cells,
+                                                                   int* __restrict__ n_cells, int max_pools, const int* pos0p,
+                                                                   int card, LaneRows lr) {
+    constexpr int NW = QSA_SEL_THREADS / 32;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
+    if (nv <= QSA_TOP) {
+        if (tid == 0) n_cells[t] = -1;
+        return;
+    }
+    const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+    const bool vec = (reinterpret_cast<size_t>(key) & 15u) == 0;
+    __shared__ unsigned hist[256];
+    __shared__ unsigned prefix_s, want_s;
+    unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = tid; b < 256; b += QSA_SEL_THREADS) hist[b] = 0;
+        __syncthreads();
+        // as k_idx_select: a warp's keys of one bin counted with one atomic
+        for (int base = 0; base < nv; base += QSA_SEL_THREADS * 4 * QSEL_U) {
+            uint4 v[QSEL_U];
+            unsigned ok[QSEL_U];
+#pragma unroll
+            for (int u = 0; u < QSEL_U; ++u) v[u] = qsel_load4(key, base + (u * QSA_SEL_THREADS + tid) * 4, nv, vec, ok[u]);
+#pragma unroll
+            for (int u = 0; u < QSEL_U; ++u)
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const unsigned k = qsel_at(v[u], m);
+                    const bool in = ((ok[u] >> m) & 1u) && (k & mask) == prefix;
+                    const unsigned bin = in ? (k >> shift) & 255u : 256u;
+                    const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                    if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+                }
+        }
+        __syncthreads();
+        if (tid < 32) {   // k_idx_select's pick, unchanged
+            const int hi = 255 - 8 * lane;
+            unsigned own = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) own += hist[hi - i];
+            unsigned before = own;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
+                if (lane >= o) before += v;
+            }
+            before -= own;
+            const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want);
+            const int first = hit ? __ffs(hit) - 1 : 31;
+            if (lane == first) {
+                unsigned acc = before;
+                int b = hi - 7;
+                for (int i = 0; i < 8; ++i) {
+                    const int bb = hi - i;
+                    if (bb == 0 || acc + hist[bb] >= want) {
+                        b = bb;
+                        break;
+                    }
+                    acc += hist[bb];
+                }
+                prefix_s = prefix | ((unsigned) b << shift);
+                want_s = want - acc;
+            }
+        }
+        __syncthreads();
+        prefix = prefix_s;
+        want = want_s;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    const unsigned thr = prefix;
+    // the final passes: warp w takes keys [w * seg, (w + 1) * seg), in steps of 32 lanes x 4 keys (index order: step, lane, key)
+    const int seg = (((nv + NW - 1) / NW) + 127) & ~127;
+    const int w0 = min(nv, warp * seg), w1 = min(nv, w0 + seg);
+    constexpr int STEP = 128 * QSEL_U;
+    __shared__ int s_eq[NW], s_own[NW], s_tot[2];
+    // pass A: per warp, the keys equal to the threshold and the owned keys at or over it
+    int n_eq = 0, n_own_ge = 0;
+    for (int b0 = w0; b0 < w1; b0 += STEP) {
+        uint4 v[QSEL_U];
+        unsigned ok[QSEL_U];
+#pragma unroll
+        for (int u = 0; u < QSEL_U; ++u) v[u] = qsel_load4(key, b0 + u * 128 + lane * 4, w1, vec, ok[u]);
+#pragma unroll
+        for (int u = 0; u < QSEL_U; ++u)
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (!((ok[u] >> m) & 1u)) continue;
+                const unsigned k = qsel_at(v[u], m);
+                const int j = b0 + u * 128 + lane * 4 + m;
+                n_eq += k == thr;
+                n_own_ge += k >= thr && kv_card(j) == card;
+            }
+    }
+    n_eq = qsel_wsum(n_eq);
+    n_own_ge = qsel_wsum(n_own_ge);
+    if (lane == 0) s_eq[warp] = n_eq, s_own[warp] = n_own_ge;
+    __syncthreads();
+    if (warp == 0) {   // exclusive scans over the warps; s_tot[0]: every key at the threshold
+        const int e = s_eq[lane], o = s_own[lane];
+        const int ee = qsel_wscan_ex(e, lane), oe = qsel_wscan_ex(o, lane);
+        s_eq[lane] = ee;
+        s_own[lane] = oe;
+        if (lane == 31) s_tot[0] = ee + e;
+    }
+    __syncthreads();
+    const bool all_ties = s_tot[0] <= (int) want;   // every key at the threshold is taken: take = key >= thr
+    const int eq_start = s_eq[warp];
+    if (!all_ties) {
+        // pass B (some ties are left out): the owned taken keys per warp, the ties taken first by index
+        __syncthreads();
+        int own = 0, eq_run = eq_start;
+        for (int b0 = w0; b0 < w1; b0 += STEP) {
+            uint4 v[QSEL_U];
+            unsigned ok[QSEL_U];
+#pragma unroll
+            for (int u = 0; u < QSEL_U; ++u) v[u] = qsel_load4(key, b0 + u * 128 + lane * 4, w1, vec, ok[u]);
+#pragma unroll
+            for (int u = 0; u < QSEL_U; ++u) {
+                int le = 0;
+#pragma unroll
+                for (int m = 0; m < 4; ++m) le += ((ok[u] >> m) & 1u) && qsel_at(v[u], m) == thr;
+                int eb = eq_run + qsel_wscan_ex(le, lane);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (!((ok[u] >> m) & 1u)) continue;
+                    const unsigned k = qsel_at(v[u], m);
+                    const int j = b0 + u * 128 + lane * 4 + m;
+                    bool take = k > thr;
+                    if (k == thr) take = eb++ < (int) want;
+                    own += take && kv_card(j) == card;
+                }
+                eq_run += qsel_wsum(le);
+            }
+        }
+        own = qsel_wsum(own);
+        __syncthreads();
+        if (lane == 0) s_own[warp] = own;
+        __syncthreads();
+        if (warp == 0) {
+            const int o = s_own[lane];
+            s_own[lane] = qsel_wscan_ex(o, lane);
+        }
+        __syncthreads();
+    }
+    // pass C: the cells, in index order
+    int* row = cells + (size_t) t * QSA_MAXSEL;
+    int out = s_own[warp], eq_run = eq_start;
+    for (int b0 = w0; b0 < w1; b0 += STEP) {
+        uint4 v[QSEL_U];
+        unsigned ok[QSEL_U];
+#pragma unroll
+        for (int u = 0; u < QSEL_U; ++u) v[u] = qsel_load4(key, b0 + u * 128 + lane * 4, w1, vec, ok[u]);
+#pragma unroll
+        for (int u = 0; u < QSEL_U; ++u) {
+            unsigned takem = 0u;
+            int le = 0;
+            if (!all_ties) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) le += ((ok[u] >> m) & 1u) && qsel_at(v[u], m) == thr;
+            }
+            int eb = all_ties ? 0 : eq_run + qsel_wscan_ex(le, lane);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (!((ok[u] >> m) & 1u)) continue;
+                const unsigned k = qsel_at(v[u], m);
+                const int j = b0 + u * 128 + lane * 4 + m;
+                bool take = all_ties ? k >= thr : k > thr;
+                if (!all_ties && k == thr) take = eb++ < (int) want;
+                if (take && kv_card(j) == card) takem |= 1u << m;
+            }
+            const int c = __popc(takem);
+            int at = out + qsel_wscan_ex(c, lane);
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                if ((takem >> m) & 1u) {
+                    const int j = b0 + u * 128 + lane * 4 + m;
+#pragma unroll
+                    for (int r = 0; r < QSA_POOL; ++r) row[at * QSA_POOL + r] = kv_local_block(j) * QSA_POOL + r;
+                    ++at;
+                }
+            out += qsel_wsum(c);
+            if (!all_ties) eq_run += qsel_wsum(le);
+        }
+    }
+    if (lane == 0) s_own[warp] = out;   // this warp's end: the last warp's is the card's selected-block count
+    __syncthreads();
+    if (tid == 0) {
+        int n = s_own[NW - 1] * QSA_POOL;
+        const int jt = p / QSA_POOL;   // the tail's block (incomplete)
+        if (kv_card(jt) == card)
+            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        n_cells[t] = n;
+    }
+}
+#endif  // !FNX_HIP
+
 }  // namespace

@@ -1302,12 +1302,34 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
+namespace {
+// REB review: FNX_QSA_V1=1 runs the original QSA score and select kernels (k_idx_score, k_idx_select) instead of
+// k_idx_score_rows / k_idx_select_v2 (qsa.cuh), which give the same picks. Read once, outside any capture's kernels
+bool qsa_v1() {
+    static const bool v = env_flag("FNX_QSA_V1");
+    return v;
+}
+#if !FNX_HIP
+void qsa_score_rows(const float* q, const __half* pl, const KvPages& g, float* scores, int max_pools, const int* pos0, const LaneRows& lr, int T,
+                    cudaStream_t s) {
+    if (T < 1 || T > MAXT) throw std::runtime_error("qsa: T out of range");
+    const dim3 grid((max_pools + 255) / 256);
+    if (T <= 8) k_idx_score_rows<8><<<grid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr, T);
+    else k_idx_score_rows<MAXT><<<grid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr, T);
+}
+#endif
+}  // namespace
+
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
+#if !FNX_HIP
+    if (!qsa_v1()) k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    else
+#endif
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
@@ -1323,6 +1345,14 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
         return;
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
+#if !FNX_HIP
+    if (!qsa_v1()) {
+        qsa_score_rows(q, pl, g, scores, max_pools, nullptr, lr, T, s);
+        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+        ck_launch("qsa_select_lanes");
+        return;
+    }
+#endif
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
     ck_launch("qsa_select_lanes");
@@ -1372,6 +1402,14 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         ck_launch("qsa");
         return;
     }
+#if !FNX_HIP
+    if (!qsa_v1()) {
+        qsa_score_rows(q, pl, g, scores, max_pools, pos0, LaneRows{}, T, s);
+        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+        ck_launch("qsa");
+        return;
+    }
+#endif
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa");

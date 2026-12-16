@@ -1,92 +1,163 @@
-# Strata (`qwen4-opt`) - Qwen4-35B-A3B at 319.6 tok/s on a Single RTX 3090
+<div align="center">
 
-Optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.25` + PR `#7774`) tuned for **Qwen4-35B-A3B** on a **single 24 GB NVIDIA RTX 3090** (`sm_86`, 300W, CUDA 12.8).
+# ⚡ Strata · Dual RTX 3090 Edition
 
-- **100% MoE experts resident in VRAM** (10,240 / 10,240 experts, zero RAM offload)
-- **262,144-token (256K) context** (`int8` KV cache) + **native Qwen4 MTP** + **CPU `strata-vision`** (`mmproj-F16.gguf`, 0 MiB VRAM) all loaded simultaneously inside **23,954 / 24,576 MiB** VRAM
-- **288.8 tok/s** decode on prose and **319.6 tok/s** decode on code (`UD-IQ4_XS`)
-- **2,496.9 tok/s** (`pp2048`) and **3,006.4 tok/s** (`pp8192`, **+52.4%** over `1,638.4 tok/s` baseline)
+### Qwen4-35B-A3B **UD-Q6_K_XL** with a **1,048,576-token context** on two 24 GB GeForce cards
 
----
+![Context](https://img.shields.io/badge/context-1%2C048%2C576_tokens-blueviolet?style=for-the-badge)
+![Decode @1M](https://img.shields.io/badge/decode%20%401M-157.5_tok%2Fs-brightgreen?style=for-the-badge)
+![Decode @8K](https://img.shields.io/badge/decode%20%408K-246_tok%2Fs-brightgreen?style=for-the-badge)
+![Switch](https://img.shields.io/badge/450K_conversation_switch-1.96_s-orange?style=for-the-badge)
+![GPUs](https://img.shields.io/badge/GPUs-2%C3%97_RTX_3090_(sm__86)-76B900?style=for-the-badge&logo=nvidia)
+![OS](https://img.shields.io/badge/Windows_11-CUDA_13.3-0078D6?style=for-the-badge&logo=windows)
+![License](https://img.shields.io/badge/license-MIT-lightgrey?style=for-the-badge)
 
-## Benchmarks (1x RTX 3090, 24 GB VRAM, 300W, CUDA 12.8)
+**A full million-token context, MTP speculative decoding and image input, on two 2020-era consumer GPUs with no NVLink.**
 
-All runs below keep 100% of MoE experts in VRAM (0 RAM expert offload), the 20B n-gram table (`per_layer_token_embd`) in system RAM (`--ple-io ram`), and `mmproj-F16.gguf` (858 MiB) on CPU via `strata-vision` (`0 MiB` VRAM).
-
-| Quant (`unsloth/Qwen4-35B-A3B-GGUF`) | Max Context & KV | MTP | VRAM Used | Decode (Prose) | Decode (Code) | Prefill `pp2048` / `pp8192` |
-| --- | --- | --- | --- | --- | --- | --- |
-| **`UD-IQ4_XS`** *(recommended)* | **262,144 (`int8`)** | Yes (`Q4_0` + 40.5K vocab) | **23,954 / 24,576 MiB** | **288.8 tok/s** | **319.6 tok/s** | **2,496.9 / 3,006.4 tok/s** |
-| **`UD-IQ4_NL`** | **262,144 (`q4_0`)** | Yes (`Q4_0` + 40.5K vocab) | **23,708 / 24,576 MiB** | **279.6 tok/s** | - | **2,406.9 tok/s** (`pp2048`) |
-| `UD-Q4_K_M` | 16,384 (`int8`) | Yes | fits 24 GB | - | - | - |
-| `UD-Q4_K_XL` | 8,192 (`q4_0`) | No | fits 24 GB | - | - | - |
-
-Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseline `v0.2.25` + PR `#7774`) to **181.4 tok/s**, while `pp8192` prefill jumped from **1,638.4 tok/s** to **3,006.4 tok/s** (`+52.4%`).
+</div>
 
 ---
 
-## What Changed in `qwen4-opt`
+## 🏁 What to expect on identical hardware
 
-1. **Fused `256x8` router + resident expert planner (`route_and_plan_256x8`)**: Upstream `native_router` fast path only handled `512x10` (Qwen3.8-Flash-Next). `qwen4-opt` fuses Qwen4's `256x8` top-k routing and `resident_plan` into a single CUDA kernel launch (`verify_kernels.cu`, `verify.cpp`, `native_router.cu`).
-2. **Ampere (`sm_86`) default tuning & kernel fusion (`nv_defaults.cpp`, `native_bf16.cu`, `iq_kernels.cu`, `i8_expert.cuh`)**: Enabled `STRATA_QFUSE=1`, `STRATA_Q8_INPLACE=1`, `STRATA_SMALL_UNR=3`, `STRATA_Q8_SM60_BPS=6`, plus `lfuse_on(n >= 1)` and `self_commit` paths for single-token and speculative decode, Gated DeltaNet (`gdn_ab_body`), and `native_bf16` GEMV optimizations.
-3. **40-block trunk split & native Qwen4 MTP pack (`terminal/tools/qwen4_split_gguf.py`, `terminal/tools/qwen4_mtp_rt.py`)**: Cleanly splits the 40-layer trunk from the in-file `blk.40` MTP block and `per_layer_token_embd`, and packs `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` into a fast `Q4_0` + `40.5K` EN draft-vocab runtime pack.
+Measured on Dec 16, 2026 with batch 1 and greedy decoding (temperature 0), with MTP K=4 drafts plus lookup drafts.
+Each run asked for a 600-token answer after a long prompt. Full method: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Context in the prompt | Decode, stock QSA kernels | **Decode, this build** | Gain | Prompt read (prefill), this build |
+|---:|---:|---:|---:|---:|
+| ~8K | 246.3 tok/s | **246.4 tok/s** | 0% | 1.67 s |
+| ~32K | 230.9 tok/s | **234.6 tok/s** | +2% | 5.5 s |
+| ~64K | 227.3 tok/s | **234.8 tok/s** | +3% | 10.8 s |
+| ~100K | 218.3 tok/s | **225.5 tok/s** | +3% | 17.3 s |
+| ~256K | 182.5 tok/s | **209.0 tok/s** | +15% | 49 s |
+| ~512K | 145.6 tok/s | **183.6 tok/s** | **+26%** | 114 s (was 126 s) |
+| **~1.046M** | 93.8 tok/s | **157.5 tok/s** | **+68%** | **298 s** (was 368 s) |
+
+| Also measured | Result |
+|---|---|
+| Short prompt (35 tokens) decode | **~420–430 tok/s** (428.5 and 422.7 tok/s) |
+| Return to a 449,846-token conversation after a different one | **1.96 s** (449,824 tokens reused) instead of ~100 s |
+| Needle-in-a-haystack at 256K / 512K / 768K / 1.046M, depths 10/50/90% | **12 of 12 found** |
+| Output vs. the stock QSA kernels and vs. the earlier 1M build | **Identical** (greedy, short prompt and ~100K prompt) |
+| K/V pool | **1,048,896 positions** (int8), **520 / 484 MiB VRAM free** after load |
+| Peak temps (long prefills) | GPU0 core 83 °C, hotspot 96 °C, **memory junction 108 °C**; GPU1 62 / 76 / 92 °C |
+
+### 🖥️ The test machine
+
+| Part | Spec |
+|---|---|
+| System | Alienware Aurora R12 (board 0P0JWX, BIOS 1.1.30) |
+| CPU | Intel Core i9-11900KF, 8 cores / 16 threads |
+| RAM | 64 GB DDR4 (4 × 16 GB) at 3400 MT/s |
+| GPUs | 2 × NVIDIA GeForce RTX 3090 24 GB (vBIOS 94.02.59.00.d6), **PCIe 4.0 x8 each**, no NVLink, 350 W limit (stock) |
+| Driver / CUDA | NVIDIA 617.24, CUDA toolkit 13.3 (V13.3.73) |
+| OS | Windows 11 Home 26H2 (build 26300.10253) |
+| Model storage | Samsung 990 PRO 2 TB NVMe |
+| Build tools | Visual Studio Build Tools 2022 17.14 (MSVC 14.44.35207), CMake 4.4.4, Ninja 1.13.2, Python 3.13.15 |
+
+Machine-readable copy: [specs.json](specs.json).
+
+> **Same hardware, different numbers?** Check the GPU memory clock under load first. The cards ran in P0 with the
+> NVIDIA profile setting "CUDA – Force P2 State" turned **off**. In P2 the memory clock drops and decode was about 15% slower in earlier tests.
+> <!-- TODO(owner): confirm the under-load memory clock and any AWCC/Afterburner clock offsets in use on Dec 16 -->
 
 ---
 
-## Quickstart (Build & Run on 1x RTX 3090)
+## 🚀 Quick start
 
-### 1. Build `strata` and CPU `strata-vision`
-
-```bash
-git clone https://github.com/alesha-pro/Strata.git
-cd Strata
-
-# Main CUDA engine (sm_86 for RTX 3090; adjust CMAKE_CUDA_ARCHITECTURES for your GPU)
-cmake -B build -S engine -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=86 \
-  -DCUDAToolkit_ROOT=/usr/local/cuda \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
-cmake --build build -j
-
-# Optional CPU Vision encoder (0 MiB VRAM)
-cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
-cmake --build build-vision -j
+```powershell
+git clone https://github.com/xglitch77/Strata-dual3090.git C:\strata\src
 ```
 
-### 2. Prepare `Qwen4-35B-A3B` Weights
+Then follow **[docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md)**. It covers prerequisites, the model download, building, the run config and starting the server.
+If you want a coding agent to do the install, point it at **[AGENTS.md](AGENTS.md)**.
 
-Download `UD-IQ4_XS` (both shards), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, and `mmproj-F16.gguf` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), then split the 40-layer trunk and pack the native MTP head:
-
-```bash
-# 1. Extract 40-layer trunk GGUF (leaves blk.40 MTP and per_layer_token_embd out)
-python3 terminal/tools/qwen4_split_gguf.py \
-  --in Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --out Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf
-
-# 2. Pack runtime experts directory (pack-trunk40) and expert profile
-#    using Strata packer / terminal tools (see terminal/tools/qwen4_intake.py)
-
-# 3. Build native Qwen4 MTP runtime pack (Q4_0 experts + 40.5K EN draft vocab)
-python3 terminal/tools/qwen4_mtp_rt.py \
-  --mtp-gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --out MTP/rt-q4_0-dvocab
-```
-
-### 3. Launch (256K `int8` KV + Native MTP + CPU Vision, 1x RTX 3090)
-
-```bash
-CUDA_VISIBLE_DEVICES=0 ./build/strata \
-  --pack UD-IQ4_XS/pack-trunk40 \
-  --native Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf \
-  --ple-gguf Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --ple-io ram --kv int8 --max-context 262144 --vram-reserve-mib 64 \
-  --expert-profile expert-profile-40x256.bin --expert-cache 10240 \
-  --mtp MTP/rt-q4_0-dvocab --mtp-hnorm stream --mtp-q4 all \
-  --spec 4 --spec-min-p 0.35 --prefill 512 --vision --serve
-```
+Once it's running, Strata gives you an OpenAI-compatible API at `http://127.0.0.1:8090/v1` with the model id
+`qwen4-35b-a3b-q6kxl-dual3090-1m`, plus a browser chat page at `http://127.0.0.1:8090/`.
 
 ---
 
-## Upstream & License
+## 🧠 Why this beats stock Strata on 2 × 3090
 
-Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the [MIT License](LICENSE).
+Two 24 GB cards are a tight fit for a 35B MoE at Q6 with a long context. Every MiB of VRAM that the K/V cache doesn't get costs
+context, and every latency-bound kernel costs decode speed once the context gets long. This build makes these changes:
+
+### 1. The model split across both cards, every layer
+- The `strata-split-2` ("sFNX") engine is ported to the Qwen4-35B-A3B shapes (`-DSTRATA_SPLIT_Q4=ON`). Every layer runs on **both** cards:
+  the attention and recurrent heads, each expert's FFN (512 → 256 per card), and the vocabulary. The K/V cache is split by position.
+- GeForce cards have no P2P or NVLink, so the two per-layer sums are exchanged through page-locked host memory **in fp16**.
+  `FNX_RING_F32=1` switches to fp32, which is slightly more accurate but about 30% slower decode.
+- **Native Q6_K routed experts** (decode and tensor-core prefill tiles). Unsloth's merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`,
+  `hc_*_down_inject`) are read as zero-copy row views, so the published GGUF is used **as-is** with no repacking.
+- Every routed expert stays in VRAM (`FNX_ARENA=0`, `FNX_EXPERT_RAM_GIB=off`), so no expert ever streams from RAM.
+
+### 2. Vision encoder and mmproj on the CPU and system RAM
+- Images go through `strata-vision`, Strata's own CPU Qwen vision tower (no ggml), with Unsloth's `mmproj-F16.gguf` held in **system RAM**.
+- That uses **0 MiB of VRAM**, so the ~0.9 GB the projector would take on a card goes to the K/V cache.
+- 16 encoder threads; images use 1,024 to 4,096 image tokens (`min_tokens` / `max_tokens` in the config).
+- `file:///C:/...` image URLs, including %-escapes, resolve to local Windows paths. `data:` and `http(s)` URLs work too.
+
+### 3. The exact int8 K/V pool, which is what makes 1M fit
+Stock Strata sizes the **int8** K/V pool as if it were **f16**: it fits as many pages as the f16 bytes would hold, which is about **1.79×** more
+positions than the context needs. Those extra pages only help when several requests run at once, and at `--batch 1` they sit unused.
+At 512K the stock pool was really holding about 940K positions.
+
+This build gives int8 rows **exactly** the context's pages, so `--max-context` sets the pool size:
+
+> **1,048,896 positions** for 1,048,576 context, costing only **~420–460 MiB more per card** than the old 512K setup.
+
+### 4. Faster QSA position-selection kernels, with identical picks
+Qwen4 attends to a selected subset of past positions (QSA). At long context the selection kernels were most of the decode slowdown
+(a decode round went from 9.6 ms at 100K to 23.8 ms at 1M).
+- **Score:** each pooled key is read **once per window** instead of once for every query row.
+- **Select:** uses 16-byte loads and warp-coalesced final passes, so it isn't latency-bound on a handful of SMs.
+- The picks are **the same**. `qsa_select_test` compares the new kernels against the old ones on random, tied, sparse and misaligned inputs up to
+  1,048,574 positions ("all equal"), and the greedy output is byte-identical.
+- At 1M the score kernel takes 0.152 ms instead of 0.715 ms, and select 0.351 ms instead of 0.842 ms. A 1M decode round drops from 23.8 to 14.2 ms.
+- `FNX_QSA_V1=1` switches back to the old kernels.
+
+### 5. Conversation cache that survives agent workloads
+- **12 conversation checkpoints, thinned evenly** (stock keeps the newest 6). A prompt that changes deep inside a long agent turn still reuses most of the cache.
+- The cache **frees room before it parks** a new state, so host RAM no longer briefly holds the old states plus the new one.
+- `--conversation-cache-mib 16384`: you can leave one 450K conversation for another and come back in **~2 s**.
+
+### 6. MTP speculative decoding plus lookup
+- Qwen's own MTP layer drafts **K=4** tokens a round, converted into the split engine's format (Q4_0 experts plus the draft layer's QSA indexer)
+  by `contrib/reb-dual3090/mtp_rt_sfnx.py`. It uses a 40,525-token draft vocabulary.
+- Lookup (n-gram) drafts help on repetitive text. The output is the same as plain decoding; it's just faster.
+
+### 7. Server fixes
+- A code fence glued to `</think>` ends the thinking block, which fixes empty answers. *(Niko1221, cherry-picked from upstream.)*
+- A prefix the chat template won't render on its own no longer refuses the request. *(Niko1221, cherry-picked from upstream.)*
+- The chat template maps OpenAI-style `reasoning_effort` values onto the model's own levels: medium→high, minimal→low, none→off.
+
+---
+
+## 🔧 Knobs (environment variables in the run config)
+
+| Variable | Value here | What it does |
+|---|---|---|
+| `FNX_PF_ROWS` | `2048` | Rows per prefill chunk. **Do not raise it to 4096 with the 1M pool**: with `FNX_PF_QSA_ROWS=128` that matched output exactly and was 4% faster, but it left **0 MiB free** on both cards. |
+| `FNX_PF_QSA_ROWS` | unset | Size of the QSA prefill score buffer (a multiple of 16). Only useful together with the above. |
+| `FNX_QSA_V1` | unset | `1` = the old (stock) QSA decode kernels. |
+| `FNX_RING_F32` | unset (0) | `1` = fp32 sums between the cards (lower KL, ~30% slower decode). |
+| `FNX_KV8` | unset (1) | `0` = f16 K/V instead of int8 (the 1M context won't fit). |
+| `FNX_MTP_EXPERTS` | `q4_0` | Format of the draft layer's experts (`experts-q4_0.bin`). |
+| `FNX_ARENA` / `FNX_EXPERT_RAM_GIB` | `0` / `off` | Keeps every expert in VRAM with no expert RAM cache. |
+
+---
+
+## 🙏 Credits
+
+- **Dual-3090 build engineered by Grok Bot (xAI) for [xglitch77](https://github.com/xglitch77).** Grok Bot did the engineering in this fork:
+  the Qwen4 port of the two-card split engine, CPU vision on the split engine, the exact int8 K/V pool and 1M context, the faster QSA kernels,
+  the conversation-cache changes, the MTP converter, the launch scripts, the benchmarks and these docs.
+- **[Niko1221](https://github.com/Niko1221) and the Strata contributors** wrote [Strata](https://github.com/Niko1221/Strata), the engine,
+  server and tools this is built on, plus the two server fixes cherry-picked here.
+- **[alesha-pro](https://github.com/alesha-pro) (Alexey Fateev)** wrote [`qwen4-opt`](https://github.com/alesha-pro/Strata/tree/qwen4-opt),
+  the sm_86 Qwen4-35B-A3B optimizations for a single RTX 3090 this fork includes. It also includes **Saatvik Viniak's** Qwen4 engine and packer work from that branch.
+- **Unsloth** for the Qwen4-35B-A3B GGUFs, MTP GGUF and mmproj. **Qwen** for the model.
+
+## 📜 License
+
+MIT, the same as upstream. See [LICENSE](LICENSE): *Copyright (c) 2026 Niko1221 and the Strata contributors.* The changes in this fork are released under the same license.

@@ -1,99 +1,160 @@
-# AGENTS.md
+# AGENTS.md: deterministic install guide for coding agents
 
-Version 0.2.25, engine 0.1.73. The public model families are
-Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
-source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
+You are installing **Strata Dual RTX 3090 Edition** (Qwen4-35B-A3B UD-Q6_K_XL, 1,048,576 context, 2 × RTX 3090, Windows 11).
+Follow the steps in order. After each step, run its **VERIFY** check and compare against **EXPECT**. If a check fails, stop and report it to your user
+rather than improvising. Human-readable version: [docs/BUILD_AND_RUN.md](docs/BUILD_AND_RUN.md).
 
-For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
-compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
-memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
-existing executable defaults may differ, so inspect the plan and choose the family explicitly.
+## Ground rules
 
-Strata has three parts:
+- Shell: **Windows PowerShell 5.1** unless a step says cmd. PowerShell 5.1 doesn't support `&&`; run one command per line.
+- Root folder: `$R = "C:\strata"`. If your user wants another folder, set `$env:STRATA_ROOT` and rewrite every `C:/strata` path in the run config.
+- **Never** change GPU power limits, clocks, fan curves or vBIOS. None of that is needed.
+- **Never** expose port 8090 to the internet. The server runs with `--no-api-key`.
+- **Ask your user before** stopping any other GPU process, installing drivers, or opening a firewall port.
+- Don't raise `FNX_PF_ROWS` above `2048` with the 1M context. 4096 (with `FNX_PF_QSA_ROWS=128`) leaves **0 MiB free VRAM** on both cards.
+- Don't set `FNX_KV8=0` (f16 K/V won't fit 1M) or `FNX_RING_F32=1` (~30% slower decode) unless your user asks.
+- Don't delete model files you didn't download in this session.
 
-- **The app** (`app/desktop`, the Tauri shell; `app/host`, the Node host and the web UI). It is for people who do
-  not want a terminal. One installer per system ([latest release](https://github.com/Niko1221/Strata/releases/latest)):
-  `Strata-0.2.25-windows-x64-setup.exe`, `Strata-0.2.25-linux-x86_64.AppImage`, `Strata-0.2.25-macos-arm64.dmg`.
-  The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
-  start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
-- **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
-  it and watches it. Agents use this part.
-- **The engine and the server** (`src/`, `include/`, `metal/`, `sycl/` for the C++/CUDA/HIP/SYCL/Metal engine;
-  `serve/` for the Python server with an OpenAI- and Anthropic-compatible API and a web page). `setup.py`, started by
-  `START-HERE.bat` or `setup.sh`, is setup from a source checkout, for developers. The release paths are the
-  installer and `strata launch`.
+## Step 0: Check the hardware and drivers
+```powershell
+nvidia-smi --query-gpu=index,name,memory.total,memory.used,driver_version --format=csv,noheader
+```
+**EXPECT:** exactly two lines, each `NVIDIA GeForce RTX 3090, 24576 MiB`. Memory used should be **under 1000 MiB** on each card, and the driver
+should support CUDA 13.3 (tested: `617.24`). If more VRAM is in use, ask your user to close the GPU apps (for example LM Studio).
 
-## Installing Strata for a user
+```powershell
+& "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\nvcc.exe" --version
+cmake --version
+ninja --version
+py -3.13 --version
+git --version
+Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+```
+**EXPECT:** `release 13.3`, CMake ≥ 3.24 (the engine's minimum; tested 4.4.4), Ninja (tested 1.13.2), `Python 3.13.x`, git, and `True`.
+If something's missing, install it with winget: `Nvidia.CUDA` (13.3), `Kitware.CMake`, `Ninja-build.Ninja`, `Python.Python.3.13`, `Git.Git`,
+`Microsoft.VisualStudio.2022.BuildTools` (with the "Desktop development with C++" workload). Installers may need admin rights, so ask your user.
 
-Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**. For a user who wants the desktop app, send them to the installer
-for their system (above) and [docs/INSTALL.md](docs/INSTALL.md). For an agent that has a shell, use the Terminal; the
-short version is:
+## Step 1: Clone
+```powershell
+New-Item -ItemType Directory -Force C:\strata, C:\strata\runs, C:\strata\launch, C:\strata\models | Out-Null
+git clone https://github.com/xglitch77/Strata-dual3090.git C:\strata\src
+```
+**VERIFY:** `Test-Path C:\strata\src\contrib\reb-dual3090\dual-q6-1m-vision.json` → `True`. `Test-Path C:\strata\src\engine\src\split\tools\qsa_select_test.cu` → `True`.
 
-1. Install the Terminal. It needs no administrator rights.
+## Step 2: Python venv
+```powershell
+cd C:\strata
+py -3.13 -m venv venv
+.\venv\Scripts\python.exe -m pip install -U pip "huggingface_hub[cli]"
+.\venv\Scripts\python.exe -m pip install -r src\terminal\requirements.txt gguf==0.19.0
+```
+**VERIFY:** `.\venv\Scripts\python.exe -c "import numpy, gguf, jinja2, regex, PIL; print('ok', numpy.__version__)"` → `ok 2.5.3` (or the pinned version for your Python).
 
-   ```sh
-   curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh                  # Linux, Mac
-   irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex                         # Windows PowerShell
-   ```
+## Step 3: Download the model files (~53 GB, plus the MTP GGUF)
+```powershell
+cd C:\strata
+.\venv\Scripts\hf.exe download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q6_K_XL*" "mmproj-F16.gguf" "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --local-dir models\unsloth\Qwen4-35B-A3B-GGUF
+Get-ChildItem -Recurse models\unsloth\Qwen4-35B-A3B-GGUF -Filter *UD-Q6_K_XL* | ForEach-Object { if ($_.DirectoryName -ne (Resolve-Path models\unsloth\Qwen4-35B-A3B-GGUF).Path) { Move-Item $_.FullName models\unsloth\Qwen4-35B-A3B-GGUF\ } }
+```
+**VERIFY:**
+```powershell
+Get-ChildItem models\unsloth\Qwen4-35B-A3B-GGUF -File | Select-Object Name, Length
+Test-Path models\unsloth\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf
+```
+**EXPECT:** `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf  30450999392`, `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf  21760487616`,
+`mmproj-F16.gguf  899283200`, and `True`. If the sizes differ, Unsloth has re-published the files. Tell your user; the build may still work, but the benchmarks won't match exactly.
 
-   On Windows, open a new terminal afterwards so that `strata` is on the PATH.
-2. Check what would happen. Nothing is changed:
+## Step 4: MTP draft layer
+```powershell
+cd C:\strata
+$mtp = "models\unsloth\Qwen4-35B-A3B-GGUF\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf"
+.\venv\Scripts\python.exe src\terminal\tools\qwen4_mtp_rt.py --gguf $mtp --out models\mtp-rt-q4_0 --experts q4_0
+.\venv\Scripts\python.exe src\contrib\reb-dual3090\mtp_rt_sfnx.py --rt models\mtp-rt-q4_0 --gguf $mtp --out models\mtp-rt-sfnx-1207
+Copy-Item -Force src\contrib\reb-dual3090\data\draft_vocab.bin models\mtp-rt-sfnx-1207\draft_vocab.bin
+```
+**EXPECT:** the second script prints `OK models\mtp-rt-sfnx-1207 <n> dense tensors`.
+**VERIFY:** `Get-ChildItem models\mtp-rt-sfnx-1207 | Select Name, Length` → `dense.bin 69106688`, `experts-q4_0.bin 452984832`, `draft_vocab.bin 162100`, `dense.txt` present.
+If `mtp_rt_sfnx.py` fails with an `assert e.size == NE * blob` error, step 1 didn't write Q4_0 experts. Report it.
 
-   ```sh
-   strata launch --plan --family qwen --model q2_0
-   ```
+## Step 5: Tokenizer folder
+```powershell
+cd C:\strata
+.\venv\Scripts\python.exe src\terminal\tools\strata_tokenizer.py --gguf models\unsloth\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --out models\tokenizer-qwen4-dual
+Copy-Item -Force src\contrib\reb-dual3090\chat_template.jinja models\tokenizer-qwen4-dual\chat_template.jinja
+```
+**VERIFY:** `Get-ChildItem models\tokenizer-qwen4-dual | Select Name, Length` → `merges.txt 3600844`, `vocab.json 5737005`, `token_type.json 744960`,
+`tokenizer.json`, `chat_template.jinja 11742`.
 
-3. Set up and serve without questions. It downloads the engine for the card and the model (tens of GB), starts the
-   server, prints the addresses and returns. The server keeps running.
+## Step 6: Build the engine and vision encoder (cmd)
+```powershell
+cmd /c "set STRATA_ROOT=C:\strata&& C:\strata\src\contrib\reb-dual3090\build_split.bat"
+cmd /c "set STRATA_ROOT=C:\strata&& C:\strata\src\contrib\reb-dual3090\build_vision.bat"
+```
+These can take 10–40 minutes. If the build fails with out-of-memory errors, edit `-j 8` to `-j 4` in `build_split.bat` and rerun it (it resumes).
+**VERIFY:** `Test-Path C:\strata\bld-split\src\split\strata-split-2.exe` → `True` (~23.9 MB). `Test-Path C:\strata\bld-vision\bin\strata-vision.exe` → `True`.
 
-   ```sh
-   strata launch --family qwen --model q2_0 --yes --no-tui
-   ```
+### Step 6b (optional): kernel equality test
+This compiles `engine\src\split\tools\qsa_select_test.cu` with the same nvcc flags as `kernels_p5.cu.obj` in `C:\strata\bld-split\build.ninja`
+(the DEFINES, INCLUDES and FLAGS lines). Running it prints one `same` line per case and finally `all equal`. Any `DIFF` means stop and report.
 
-   Useful flags (all of them: `strata launch --help`): `--family`, `--model-path` (files the user already has),
-   `--data-dir`, `--context 32k|64k|128k`, `--vision off|on|gpu|cpu`, `--parallel N`, `--gpu 0,1`,
-   `--access local|lan|cloudflare|tailscale`, `--port`, `--api-key-env NAME`, `--new-key`, `--save-preset NAME`,
-   `--output json`. `strata launch --status` shows what is serving, `strata launch --stop` stops it, and
-   `strata launch --show-key` prints the API key.
-4. Connect the user's apps: `strata connect` lists them, `strata connect <app> --check` sends one prompt and one tool
-   call the way that app does.
+## Step 7: Install the config and launchers
+```powershell
+Copy-Item -Force C:\strata\src\contrib\reb-dual3090\dual-q6-1m-vision.json C:\strata\runs\
+Copy-Item -Force C:\strata\src\contrib\reb-dual3090\Start-StrataDual-1M.ps1, C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
+```
+**VERIFY:** `(Get-Content C:\strata\runs\dual-q6-1m-vision.json -Raw | ConvertFrom-Json).model_name` → `qwen4-35b-a3b-q6kxl-dual3090-1m`.
+Then check that every path in the config exists:
+```powershell
+$c = Get-Content C:\strata\runs\dual-q6-1m-vision.json -Raw | ConvertFrom-Json
+@($c.exe, $c.args[1], $c.args[3], $c.args[5], $c.tokenizer, $c.vision.exe, $c.vision.mmproj) | ForEach-Object { "{0}  {1}" -f (Test-Path $_), $_ }
+```
+**EXPECT:** every line starts with `True`. Set `vision.threads` to the CPU's logical core count: `(Get-CimInstance Win32_Processor).NumberOfLogicalProcessors`.
 
-Keep the server on `127.0.0.1` unless the user asks for more. Beyond it an API key is recommended: `--access lan` makes one for you, and `--no-api-key` serves without one (a warning, never a refusal; on a public tunnel the warning is stronger). Source setup (`START-HERE.bat`, `setup.sh`) is the fallback for a developer or for a system with no release package; it is
-documented in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md). Those wrappers exist in a source checkout, not in the
-released app. Do not tell an app user to find a `.bat` file.
-Source setup does not make an unsupported model or backend compatible. Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools.
+## Step 8: Start and verify
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Start-StrataDual-1M.ps1
+```
+**EXPECT:** `Ready after N s: http://127.0.0.1:8090/v1` (N ≈ 25 warm, up to ~180 cold).
+**VERIFY:**
+```powershell
+(Invoke-RestMethod http://127.0.0.1:8090/v1/models).data.id
+Select-String -Path C:\strata\runs\dual-q6-1m.log -Pattern 'K/V pool' | Select-Object -Last 1
+```
+**EXPECT:** `qwen4-35b-a3b-q6kxl-dual3090-1m`, and a log line containing `context 1048576, MTP K=4`, `2 cards, sums between them fp16`,
+`K/V pool (int8) 1048896 positions free`, `VRAM free` with a few hundred MiB per card (reference: 520 / 484).
+If VRAM free is **0** on either card, something else is using the GPU. Stop and report.
 
-## Working on the code
+```powershell
+$b = '{"model":"qwen4-35b-a3b-q6kxl-dual3090-1m","messages":[{"role":"user","content":"List the first 12 Fibonacci numbers, comma separated."}],"max_tokens":100,"temperature":0}'
+(Invoke-RestMethod http://127.0.0.1:8090/v1/chat/completions -Method Post -ContentType 'application/json' -Body $b).choices[0].message.content
+Select-String -Path C:\strata\runs\dual-q6-1m.log -Pattern 'tok/s' | Select-Object -Last 1
+```
+**EXPECT:** the answer contains `0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89` (or the same starting at 1), and the log shows roughly **400+ tok/s** on this short prompt.
 
-- How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
-  the [paper](docs/paper/Strata-Paper.pdf).
-- The Terminal: [docs/TERMINAL.md](docs/TERMINAL.md) and [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md). The app,
-  the packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
-- AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
-  Mac (Metal): [docs/MAC.md](docs/MAC.md).
-- Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`). The app's UI
-  tests run with `npm test` in `app/host`. Setup's own tests run without a GPU or downloads:
-  `python tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
-- Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
-  with what they were measured on. Make no claim without a measurement.
+## Step 9: Stop when asked
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-StrataDual.ps1
+```
+**VERIFY:** `nvidia-smi --query-gpu=memory.used --format=csv,noheader` shows both cards back under ~1000 MiB.
 
-## Contributing a change or report
+## Environment variables the engine reads (relevant ones)
 
-The rules are in **[CONTRIBUTING.md](.github/CONTRIBUTING.md)**. Read it before you open an issue or a pull request, and
-follow it whether a person or an agent writes the text. The short version:
+| Var | Set here | Allowed | Effect |
+|---|---|---|---|
+| `FNX_MTP_EXPERTS` | `q4_0` | `q2_0`, `q4_0` | Format of the draft layer's experts. Must be `q4_0` for `mtp_rt_sfnx.py` output. |
+| `FNX_ARENA` | `0` | `0`, `1` | `0` = no expert arena. Required with `FNX_EXPERT_RAM_GIB=off`. |
+| `FNX_EXPERT_RAM_GIB` | `off` | GiB or `off` | `off` = every routed expert in VRAM. |
+| `FNX_EXPERT_PROFILE` | not set | path | Only read when the expert RAM cache is on. Not needed here. |
+| `FNX_PF_ROWS` | `2048` | multiple of 16, 16–8192 | Prefill chunk rows. **Keep 2048** with 1M. |
+| `FNX_PF_QSA_ROWS` | not set | positive multiple of 16 | QSA prefill score buffer rows. Only matters if you change `FNX_PF_ROWS`. |
+| `FNX_QSA_V1` | not set | `1` | Old QSA decode kernels. Same output, slower at long context. |
+| `FNX_QSA_DENSE` | not set | `1` | Skips the QSA selection (every position kept). Not tested in this build; leave it unset. |
+| `FNX_RING_F32` | not set | `0`, `1` | fp32 sums between the cards (~30% slower decode). |
+| `FNX_KV8` | not set (=1) | `0`, `1` | `0` = f16 K/V; 1M won't fit. |
+| `CUDA_VISIBLE_DEVICES` | `0,1` (launcher) | | Both 3090s, in bus order. |
 
-- Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]` or
-  `[Other]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
-- Search the open and closed issues and pull requests first, and add to a thread that already covers your point.
-- Agree the scope in an issue before a large feature, a refactor or a change to a default.
-- One problem per pull request. Lead with the problem and the result, then the approach, then the validation
-  (passed, failed and not run, kept apart) and the limits.
-- A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
-- Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
-- Change a default only where you measured it faster, and show the numbers with what they were measured on.
-- Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as
-  unconfirmed static analysis.
-- A report from hardware the maintainers do not have is welcome. Follow
-  [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
-  testing, and say what you did not test.
-- Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+## What not to do
+- Don't run two servers on port 8090. The launcher checks `/v1/models` first.
+- Don't point `--native` at shard 2 or at a re-quantized file. Use Unsloth's shard 1 as downloaded.
+- Don't move `mmproj-F16.gguf` to the GPU. It's on the CPU on purpose, to save VRAM for the K/V pool.
+- Don't add `Start-StrataDual-1M.ps1` to startup or a scheduled task unless your user asks.

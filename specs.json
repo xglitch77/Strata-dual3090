@@ -1,0 +1,134 @@
+{
+  "measured": "2026-12-16 (read-only queries on the benchmark machine; no serial numbers collected)",
+  "system": {
+    "vendor": "Alienware",
+    "model": "Aurora R12",
+    "baseboard": "Alienware 0P0JWX",
+    "bios": "1.1.30"
+  },
+  "cpu": {
+    "model": "11th Gen Intel Core i9-11900KF @ 3.50GHz",
+    "cores": 8,
+    "threads": 16
+  },
+  "ram": {
+    "total_gb": 64,
+    "modules": "4 x 16 GB DDR4",
+    "speed_mts": 3400,
+    "configured_mts": 3400,
+    "part_number": "XJV223-MIE"
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "position": "top slot (runs hottest)",
+      "model": "NVIDIA GeForce RTX 3090",
+      "vram_mib": 24576,
+      "arch": "Ampere sm_86",
+      "pcie": {
+        "gen_current": 4,
+        "gen_max": 4,
+        "width_current": 8,
+        "width_max": 16
+      },
+      "power_limit_w": 350,
+      "power_default_w": 350,
+      "power_max_w": 350,
+      "vbios": "94.02.59.00.d6",
+      "pci_bus": "02:00.0"
+    },
+    {
+      "index": 1,
+      "position": "lower slot",
+      "model": "NVIDIA GeForce RTX 3090",
+      "vram_mib": 24576,
+      "arch": "Ampere sm_86",
+      "pcie": {
+        "gen_current": 4,
+        "gen_max": 4,
+        "width_current": 8,
+        "width_max": 16
+      },
+      "power_limit_w": 350,
+      "power_default_w": 350,
+      "power_max_w": 350,
+      "vbios": "94.02.59.00.d6",
+      "pci_bus": "03:00.0"
+    }
+  ],
+  "gpu_interconnect": "no NVLink; nvidia-smi topo: PXB (through PCIe bridges); the cards exchange data through page-locked host memory",
+  "gpu_clock_notes": "Under-load clocks weren't re-measured on Dec 16. On Dec 10 the cards ran P0 with a 10001 MHz memory clock (nvidia-smi) after the NVIDIA profile setting 'CUDA - Force P2 State' was turned off; vendor tuning: Alienware Command Center. TODO(owner): confirm any clock offsets.",
+  "nvidia_driver": "617.24",
+  "cuda_driver_api": "13.4 (nvidia-smi 'CUDA UMD Version')",
+  "cuda_toolkit": "13.3 (nvcc V13.3.73)",
+  "os": {
+    "name": "Windows 11 Home",
+    "version": "10.0.26300",
+    "display_version": "26H2",
+    "build": "26300.10253"
+  },
+  "toolchain": {
+    "msvc": "Visual Studio Build Tools 2022 17.14.42 (MSVC 14.44.35207)",
+    "cmake": "4.4.4",
+    "ninja": "1.13.2",
+    "python": "3.13.15",
+    "git": "2.54.0.windows.1"
+  },
+  "python_venv": {
+    "certifi": "2026.10.19",
+    "charset-normalizer": "3.5.1",
+    "colorama": "0.4.6",
+    "gguf": "0.19.0",
+    "idna": "3.20",
+    "Jinja2": "3.1.6",
+    "MarkupSafe": "3.0.3",
+    "numpy": "2.5.3",
+    "pillow": "13.0.0",
+    "psutil": "7.2.2",
+    "PyYAML": "6.0.3",
+    "regex": "2026.9.10",
+    "requests": "2.34.2",
+    "tqdm": "4.70.1",
+    "truststore": "0.10.5",
+    "urllib3": "2.8.0"
+  },
+  "model_storage": {
+    "device": "Samsung SSD 990 PRO with Heatsink 2TB",
+    "bus": "NVMe",
+    "media": "SSD"
+  },
+  "model": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "quant": "UD-Q6_K_XL",
+    "files": {
+      "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": 30450999392,
+      "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": 21760487616,
+      "mmproj-F16.gguf": 899283200
+    },
+    "mtp_source": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (Unsloth's Dec 7, 2026 update)"
+  },
+  "build": {
+    "cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_Q4=ON -DSTRATA_SPLIT_DF2=OFF -DSTRATA_SPLIT_ARCH=86 -DSTRATA_BUILD_TESTS=OFF",
+    "cache_defaults_seen": {
+      "STRATA_SPLIT_CARDS": "2",
+      "STRATA_SPLIT_PF_JOB": "64",
+      "STRATA_NATIVE_EXPERTS": "ON",
+      "STRATA_Q6K_EXPERTS": "ON",
+      "STRATA_WINDOW_MAX_T": "auto"
+    },
+    "target": "strata-split-2",
+    "source_commit": "93719d5c6"
+  },
+  "run": {
+    "max_context": 1048576,
+    "kv": "int8, 1,048,896 positions",
+    "batch": 1,
+    "spec": "MTP K=4 + lookup 15",
+    "conversation_cache_mib": 16384,
+    "FNX_PF_ROWS": 2048,
+    "vram_free_after_load_mib": [
+      520,
+      484
+    ]
+  }
+}

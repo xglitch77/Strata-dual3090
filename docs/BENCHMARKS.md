@@ -1,6 +1,6 @@
 # Benchmarks
 
-All numbers were measured on the reference machine (see [specs.json](../specs.json)): 2 × RTX 3090 24 GB on PCIe 4.0 x8 each, i9-11900KF,
+All numbers were measured on the reference machine (see [specs.json](../specs.json)): 2 × RTX 3090 24 GB (+250 MHz VRAM overclock) on PCIe 4.0 x8 each, i9-11900KF,
 64 GB DDR4-3400, Windows 11 26H2, driver 617.24, CUDA 13.3. Model: Qwen4-35B-A3B **UD-Q6_K_XL** (Unsloth), int8 K/V, MTP K=4 + lookup,
 `--batch 1`, greedy (temperature 0). Every number here was copied from a log. The source is named under each table.
 

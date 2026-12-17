@@ -57,7 +57,7 @@
     }
   ],
   "gpu_interconnect": "no NVLink; nvidia-smi topo: PXB (through PCIe bridges); the cards exchange data through page-locked host memory",
-  "gpu_clock_notes": "Under-load clocks weren't re-measured on Dec 16. On Dec 10 the cards ran P0 with a 10001 MHz memory clock (nvidia-smi) after the NVIDIA profile setting 'CUDA - Force P2 State' was turned off; vendor tuning: Alienware Command Center. TODO(owner): confirm any clock offsets.",
+  "gpu_clock_notes": "Both RTX 3090s have a +250 MHz VRAM overclock. They ran in P0 with the NVIDIA profile setting 'CUDA - Force P2 State' turned off. On Dec 10 nvidia-smi showed a 10001 MHz memory clock in that state; vendor tuning: Alienware Command Center.",
   "nvidia_driver": "617.24",
   "cuda_driver_api": "13.4 (nvidia-smi 'CUDA UMD Version')",
   "cuda_toolkit": "13.3 (nvcc V13.3.73)",

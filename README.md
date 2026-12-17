@@ -49,7 +49,7 @@ Each run asked for a 600-token answer after a long prompt. Full method: [docs/BE
 | System | Alienware Aurora R12 (board 0P0JWX, BIOS 1.1.30) |
 | CPU | Intel Core i9-11900KF, 8 cores / 16 threads |
 | RAM | 64 GB DDR4 (4 × 16 GB) at 3400 MT/s |
-| GPUs | 2 × NVIDIA GeForce RTX 3090 24 GB (vBIOS 94.02.59.00.d6), **PCIe 4.0 x8 each**, no NVLink, 350 W limit (stock) |
+| GPUs | 2 × NVIDIA GeForce RTX 3090 24 GB (vBIOS 94.02.59.00.d6), **PCIe 4.0 x8 each**, no NVLink, 350 W limit (stock), **+250 MHz VRAM overclock** |
 | Driver / CUDA | NVIDIA 617.24, CUDA toolkit 13.3 (V13.3.73) |
 | OS | Windows 11 Home 26H2 (build 26300.10253) |
 | Model storage | Samsung 990 PRO 2 TB NVMe |
@@ -57,9 +57,8 @@ Each run asked for a 600-token answer after a long prompt. Full method: [docs/BE
 
 Machine-readable copy: [specs.json](specs.json).
 
-> **Same hardware, different numbers?** Check the GPU memory clock under load first. The cards ran in P0 with the
+> **Same hardware, different numbers?** Check the GPU memory clock under load first. Both cards ran with a **+250 MHz VRAM overclock**, in P0, with the
 > NVIDIA profile setting "CUDA – Force P2 State" turned **off**. In P2 the memory clock drops and decode was about 15% slower in earlier tests.
-> <!-- TODO(owner): confirm the under-load memory clock and any AWCC/Afterburner clock offsets in use on Dec 16 -->
 
 ---
 

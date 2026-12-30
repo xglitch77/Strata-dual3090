@@ -1,14 +1,24 @@
-# Start the 1M-context copy of Strata dual-3090 (patched exe, Qwen4-35B-A3B UD-Q6_K_XL, 1,048,576 context) on http://127.0.0.1:8090/v1
+# Start the 1M-context copy of Strata dual-3090 (patched exe, Qwen4-35B-A3B UD-Q6_K, 1,048,576 context) on http://127.0.0.1:8090/v1
 # Same port as the normal 512K setup, so only one can run at a time. Uses the same runs\dual.pid, so Stop-StrataDual.ps1 stops it.
+# The default config is runs\dual-q6-1m-vision.json (GPU vision). Copy dual-q6-1m-vision-cpu.json over that file to fall back to CPU vision.
 $ErrorActionPreference = 'Stop'
 $root = if ($env:STRATA_ROOT) { $env:STRATA_ROOT } else { 'C:\strata' }
 $pidFile = "$root\runs\dual.pid"
 $port = 8090
 $model = 'qwen4-35b-a3b-q6kxl-dual3090-1m'
 $url = "http://127.0.0.1:$port/v1/models"
+$configPath = "$root\runs\dual-q6-1m-vision.json"
 $Host.UI.RawUI.WindowTitle = 'Strata dual-3090 1M (port 8090)'
 function Get-Served { try { @((Invoke-RestMethod $url -TimeoutSec 3).data | ForEach-Object { $_.id }) } catch { $null } }
 function Test-Up { $s = Get-Served; $s -and ($s -contains $model) }
+function Get-VisionMode {
+    try {
+        $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
+        if ($cfg.vision -and $cfg.vision.gpu) { return 'GPU vision' }
+        if ($cfg.vision) { return 'CPU vision' }
+        return 'images off'
+    } catch { return 'vision mode unknown' }
+}
 $s = Get-Served
 if ($s) {
     if ($s -contains $model) { Write-Host "Strata 1M is already running on http://127.0.0.1:$port/v1" -ForegroundColor Green; Start-Sleep 5; exit 0 }
@@ -30,6 +40,7 @@ while (-not (Test-Up)) {
     if (((Get-Date) - $t0).TotalMinutes -gt 15) { Write-Host 'Not ready after 15 minutes; stopping it.' -ForegroundColor Red; & "$root\launch\Stop-StrataDual.ps1" -Quiet; Read-Host 'Press Enter to close'; exit 1 }
     Start-Sleep 3
 }
-Write-Host ("Ready after {0:N0} s: http://127.0.0.1:$port/v1  (model $model, 1,048,576 context, images on via CPU vision)" -f ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
+$visionMode = Get-VisionMode
+Write-Host ("Ready after {0:N0} s: http://127.0.0.1:$port/v1  (model $model, 1,048,576 context, images on via $visionMode)" -f ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
 Write-Host "Chat UI: http://127.0.0.1:$port/   Stop it with the ""Stop Strata Dual-3090"" shortcut."
 Start-Sleep 8

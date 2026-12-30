@@ -1,7 +1,9 @@
 # Build and run: Strata Dual RTX 3090 Edition (Windows 11)
 
-This guide gets you from a clean Windows 11 PC with two RTX 3090s to Qwen4-35B-A3B UD-Q6_K_XL serving a **1,048,576-token** context
+This guide gets you from a clean Windows 11 PC with two RTX 3090s to Qwen4-35B-A3B **UD-Q6_K** (Unsloth Dynamic v3.5) serving a **1,048,576-token** context
 on `http://127.0.0.1:8090/v1`. Plan on about an hour, mostly downloads and the CUDA build.
+
+The served model id is still `qwen4-35b-a3b-q6kxl-dual3090-1m`. That id is kept so existing clients keep working; the recommended weights are UD-Q6_K, not UD-Q6_K_XL.
 
 Everything goes under one folder, **`C:\strata`**. Using a different folder is fine: set `STRATA_ROOT` and edit the paths in the run config to match.
 
@@ -9,12 +11,14 @@ Everything goes under one folder, **`C:\strata`**. Using a different folder is f
 C:\strata\
   src\                      this repository (git clone)
   venv\                     Python virtual environment
-  models\unsloth\Qwen4-35B-A3B-GGUF\   the downloaded GGUFs
+  models\unsloth\Qwen4-35B-A3B-GGUF\   the downloaded GGUFs (UD-Q6_K shards live in UD-Q6_K\)
+  models\qwen4-q6k-embq8\   converted shard 1 (Q8_0 embedding) plus shard 2
   models\mtp-rt-q4_0\       MTP draft layer, step 1 (intermediate)
   models\mtp-rt-sfnx-1207\  MTP draft layer for the split engine (used at run time)
   models\tokenizer-qwen4-dual\
   bld-split\                engine build (strata-split-2.exe)
-  bld-vision\               CPU vision encoder build (strata-vision.exe)
+  bld-vision-cuda\          CUDA vision encoder build (default)
+  bld-vision\               CPU vision encoder build (fallback)
   runs\                     run config, logs, pid file
   launch\                   start/stop scripts
 ```
@@ -36,8 +40,8 @@ These are the exact versions on the reference machine. Newer versions will proba
 | Python | **3.13.15** (64-bit) | `winget install Python.Python.3.13` |
 | Git | 2.54 | `winget install Git.Git` |
 | Hugging Face CLI | any recent | `pip install -U "huggingface_hub[cli]"` |
-| RAM | 64 GB tested | The vision projector and the conversation cache (up to 16 GiB) live in system RAM. |
-| Disk | ~60 GB free on an NVMe SSD | The Q6_K_XL shards alone are 52.2 GB. |
+| RAM | 64 GB tested | The conversation cache (up to 16 GiB) lives in system RAM. GPU vision keeps the projector on the card. |
+| Disk | ~80 GB free on an NVMe SSD | UD-Q6_K is ~50.9 GB; the converted shard 1 adds ~29.3 GB. Shard 2 can be a hard link. |
 
 **GPUs:** two RTX 3090s (24 GB, sm_86). Nothing else should be using VRAM when you start: close LM Studio, games and similar apps.
 The launcher refuses to start if GPU0 has more than 2,500 MiB in use or GPU1 more than 1,000 MiB.
@@ -67,26 +71,40 @@ and urllib3 2.8.0.
 
 ## 4. Get the model files
 
-All the model files come from **[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)** on Hugging Face:
+All the model files come from **[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)** on Hugging Face.
+The recommended shards sit in the `UD-Q6_K/` folder of that repo:
 
 | File | Size | Used for |
 |---|---:|---|
-| `Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf` | 30,450,999,392 B | the model (shard 1; the engine finds shard 2 next to it) |
-| `Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | 21,760,487,616 B | the model (shard 2) |
-| `mmproj-F16.gguf` | 899,283,200 B | vision projector (CPU) |
-| `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | — | MTP draft layer source (Unsloth's Dec 7, 2026 update) |
+| `UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf` | 29,186,981,984 B | downloaded shard 1 (Q6_K token embedding; convert before serving) |
+| `UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf` | 21,760,487,616 B | shard 2 (same bytes as the UD-Q6_K_XL shard 2) |
+| `mmproj-F16.gguf` | 899,283,200 B | vision projector |
+| `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` | 2,006,805,984 B | MTP draft layer source |
 
 ```powershell
 cd C:\strata
-.\venv\Scripts\hf.exe download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q6_K_XL*" "mmproj-F16.gguf" "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --local-dir models\unsloth\Qwen4-35B-A3B-GGUF
+.\venv\Scripts\hf.exe download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q6_K/*" "mmproj-F16.gguf" "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --local-dir models\unsloth\Qwen4-35B-A3B-GGUF
 ```
 
-> TODO(maintainer): check whether the Q6_K_XL shards sit in a `UD-Q6_K_XL/` subfolder of the Hugging Face repo. If they do, move both shards
-> up into `models\unsloth\Qwen4-35B-A3B-GGUF\` so the paths in the run config work. The sizes above are the ones that were benchmarked.
+The Hugging Face repo also has a `UD-Q6_K_XL/` folder. That is the previous / alternative quant (see [Which config to use](#which-config-to-use)).
 
-**No main-model conversion is needed.** The split engine reads the Unsloth file directly with `--native`.
+### 4a. Convert the token embedding (required for UD-Q6_K)
 
-### 4a. Build the MTP draft layer (two steps plus the vocabulary)
+`strata-split-2` reads `token_embd.weight` as Q8_0. Unsloth Dynamic v3.5 UD-Q6_K stores that tensor as Q6_K, so the stock file fails with
+`fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)`. `contrib/reb-dual3090/conv_emb.py` re-encodes **only** that tensor
+(relative RMSE about 0.5%) and hard-links shard 2. Point `--native` at the converted shard 1.
+
+```powershell
+cd C:\strata
+.\venv\Scripts\python.exe src\contrib\reb-dual3090\conv_emb.py --shard1 models\unsloth\Qwen4-35B-A3B-GGUF\UD-Q6_K\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --out-dir models\qwen4-q6k-embq8
+```
+
+Expect a line like `requant relative RMSE vs Q6_K values: 0.00xxx`, then `wrote ... 29310148704`, and `part2 hard-linked` (or `copied` if the hard link is not possible).
+Converted shard 1 is 123,166,720 B larger than the download.
+
+UD-Q6_K_XL already has a Q8_0 embedding, so skip this step if you are using that fallback.
+
+### 4b. Build the MTP draft layer (two steps plus the vocabulary)
 
 ```powershell
 cd C:\strata
@@ -100,14 +118,12 @@ copy src\contrib\reb-dual3090\data\draft_vocab.bin models\mtp-rt-sfnx-1207\draft
 ```
 
 When it's done, `models\mtp-rt-sfnx-1207\` should hold `dense.bin` (69,106,688 B), `dense.txt`, `experts-q4_0.bin` (452,984,832 B) and `draft_vocab.bin` (162,100 B).
+`--experts q4_0` is required: `mtp_rt_sfnx.py` asserts Q4_0 expert blobs. If it fails with `assert e.size == NE * blob`, step 1 did not write Q4_0 experts.
 
-> TODO(maintainer): the flags for step 1 (`--experts q4_0`) were worked out from what `mtp_rt_sfnx.py` asserts (Q4_0 expert blobs). They weren't
-> recorded when the reference folder was built, so compare your file sizes against the ones above.
-
-### 4b. Tokenizer folder
+### 4c. Tokenizer folder
 
 ```powershell
-.\venv\Scripts\python.exe src\terminal\tools\strata_tokenizer.py --gguf models\unsloth\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --out models\tokenizer-qwen4-dual
+.\venv\Scripts\python.exe src\terminal\tools\strata_tokenizer.py --gguf models\unsloth\Qwen4-35B-A3B-GGUF\UD-Q6_K\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --out models\tokenizer-qwen4-dual
 Copy-Item -Force src\contrib\reb-dual3090\chat_template.jinja models\tokenizer-qwen4-dual\chat_template.jinja
 ```
 
@@ -123,6 +139,7 @@ Open a normal **cmd** window. The scripts load the MSVC environment themselves.
 ```bat
 set STRATA_ROOT=C:\strata
 C:\strata\src\contrib\reb-dual3090\build_split.bat
+C:\strata\src\contrib\reb-dual3090\build_vision_cuda.bat
 C:\strata\src\contrib\reb-dual3090\build_vision.bat
 ```
 
@@ -135,14 +152,20 @@ cmake -S engine -B ..\bld-split -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENA
   -DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_Q4=ON -DSTRATA_SPLIT_DF2=OFF -DSTRATA_SPLIT_ARCH=86 -DSTRATA_BUILD_TESTS=OFF ^
   -DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.3/bin/nvcc.exe"
 cmake --build ..\bld-split --target strata-split-2 -j 8 -- -k 0
+cmake -S terminal\tools\vision -B ..\bld-vision-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_VISION_CUDA=ON ^
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_PORTABLE=OFF ^
+  -DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.3/bin/nvcc.exe"
+cmake --build ..\bld-vision-cuda --target strata-vision -j 8
 cmake -S terminal\tools\vision -B ..\bld-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
 cmake --build ..\bld-vision --target strata-vision -j 8
 ```
 
-The results are `C:\strata\bld-split\src\split\strata-split-2.exe` (about 23.9 MB) and `C:\strata\bld-vision\bin\strata-vision.exe`.
+The results are `C:\strata\bld-split\src\split\strata-split-2.exe` (about 23.9 MB), `C:\strata\bld-vision-cuda\bin\strata-vision.exe` (default, GPU)
+and `C:\strata\bld-vision\bin\strata-vision.exe` (CPU fallback).
 The CUDA build takes a while. If it runs out of RAM, use `-j 4` (the reference build used `-j 4`).
 
 `STRATA_PORTABLE=OFF` tunes the vision encoder for **your** CPU, so build it on the machine that will run it.
+Build the CPU encoder even if you plan to use the GPU: the CPU config is the fallback when a card is short of VRAM.
 
 ---
 
@@ -150,6 +173,8 @@ The CUDA build takes a while. If it runs out of RAM, use `-j 4` (the reference b
 
 ```powershell
 copy C:\strata\src\contrib\reb-dual3090\dual-q6-1m-vision.json C:\strata\runs\
+copy C:\strata\src\contrib\reb-dual3090\dual-q6-1m-vision-cpu.json C:\strata\runs\
+copy C:\strata\src\contrib\reb-dual3090\dual-q6-1m-vision-xl.json C:\strata\runs\
 copy C:\strata\src\contrib\reb-dual3090\Start-StrataDual-1M.ps1 C:\strata\launch\
 copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
 ```
@@ -159,11 +184,11 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
 ```json
 {
   "exe": "C:/strata/bld-split/src/split/strata-split-2.exe",
-  "args": ["--native", "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+  "args": ["--native", "C:/strata/models/qwen4-q6k-embq8/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
            "--mtp", "C:/strata/models/mtp-rt-sfnx-1207",
            "--draft-vocab", "C:/strata/models/mtp-rt-sfnx-1207/draft_vocab.bin",
            "--max-context", "1048576", "--spec", "4",
-           "--conversation-cache-mib", "16384", "--batch", "1", "--vision"],
+           "--conversation-cache-mib", "16384", "--batch", "2", "--vision"],
   "env": { "FNX_MTP_EXPERTS": "q4_0", "FNX_ARENA": "0", "FNX_EXPERT_RAM_GIB": "off", "FNX_PF_ROWS": "2048" },
   "cwd": "C:/strata/runs",
   "model_name": "qwen4-35b-a3b-q6kxl-dual3090-1m",
@@ -171,18 +196,33 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
   "host": "127.0.0.1", "port": 8090,
   "tokenizer": "C:/strata/models/tokenizer-qwen4-dual",
   "gpu": [0, 1],
-  "vision": { "exe": "C:/strata/bld-vision/bin/strata-vision.exe",
+  "vision": { "exe": "C:/strata/bld-vision-cuda/bin/strata-vision.exe",
               "mmproj": "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf",
-              "model": "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
-              "max_tokens": 4096, "min_tokens": 1024, "threads": 16 },
+              "model": "C:/strata/models/qwen4-q6k-embq8/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
+              "max_tokens": 4096, "min_tokens": 1024, "threads": 16,
+              "gpu": true, "cuda_device": 0 },
   "reasoning_effort": "medium",
   "reasoning_loop_recovery": "wrap"
 }
 ```
 
-- `vision.threads`: set it to your CPU's logical core count (16 on the i9-11900KF).
+- `vision.threads`: set it to your CPU's logical core count (16 on the i9-11900KF). The GPU encoder still reads this field.
+- `vision.cuda_device`: the card that runs the vision encoder, numbered like `nvidia-smi`. Default **0**. Put vision on the card that is **not** driving the display, because Windows already uses VRAM on the display card. Check with `nvidia-smi --query-gpu=index,display_active,memory.used --format=csv`. If GPU0 drives the display, set `cuda_device` to 1.
+- `--batch 2`: two slots, about 64 MiB extra per card. A second request can run without evicting the first conversation's cache. `--batch 1` is fine if you need that VRAM back.
 - `reasoning_effort`: the default thinking level when a client doesn't send one.
 - `reasoning_loop_recovery`: `"wrap"` is set in this 1M config, and in the other dual Qwen4 templates in `contrib/reb-dual3090/`. Qwen4 long-context thinking-block loop detection and this mode are included, ported from upstream PRs #8215, #9411, and #9103. When the thinking repeats whole passages, the server closes it with a short wrap-up on the same KV prefix and lets the answer continue. Thinking that does not repeat is not cut.
+
+### Which config to use
+
+| Config | When |
+|---|---|
+| `dual-q6-1m-vision.json` (default) | UD-Q6_K, GPU vision. The encoder needs about 1.2–1.5 GB on one card. With Q6_K there is room on a desktop dual 3090. |
+| `dual-q6-1m-vision-cpu.json` | Same Q6_K weights, CPU vision. Use this if a card has under 200 MB free after load, if GPU vision OOMs, or if the display card is the only one with headroom. |
+| `dual-q6-1m-vision-xl.json` | Previous / alternative UD-Q6_K_XL weights, CPU vision. XL uses more VRAM, so GPU vision is not the default there. |
+
+To switch the launcher to a fallback, copy that JSON over `C:\strata\runs\dual-q6-1m-vision.json`.
+
+GPU vision measured 2.5 s end-to-end for a cat image vs 39.7 s on the CPU. In real agent runs the median per image was 6.5 s on the GPU vs 19.8 s on the CPU.
 
 ### Start / stop
 
@@ -191,11 +231,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Start-Strat
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-StrataDual.ps1
 ```
 
-Startup takes about 25 s on the reference machine once the files are in the OS cache, and 1–3 minutes on a cold start. The engine log should show:
+Startup takes about 25 s on the reference machine once the files are in the OS cache, and 1–3 minutes on a cold start. The logs should show:
 
 ```text
-sfnx: ... context 1048576, MTP K=4, lookup 15, 1 slot(s); 2 cards, sums between them fp16; K/V pool (int8) 1048896 positions free; VRAM free 520 / 484 MiB
+strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 0.8 s, on the GPU
+strata-vision: warmed up at 4096 image tokens in 3.9 s, 1156 MiB of GPU memory
+sfnx: ... context 1048576, MTP K=4, lookup 15, 2 slot(s); 2 cards, sums between them fp16; K/V pool (int8) 1047936 positions free; VRAM free 0 / 998 MiB
 ```
+
+The engine's `VRAM free` line is measured before (or without counting) the vision process on the vision card, so **0 on that card is expected** with GPU vision.
+After Strata is fully loaded, including the vision process, check nvidia-smi:
+
+```powershell
+nvidia-smi --query-gpu=index,memory.used,memory.total,memory.free --format=csv
+```
+
+Each card must show **at least 200 MB free**. Below 200 MB on a card: stop, then fall back in this order: CPU vision config, `--batch 1`, shorter context.
 
 The launcher binds to `127.0.0.1`. To reach Strata from other devices on your LAN, change `'--host','127.0.0.1'` to `'0.0.0.0'` in the script
 **and** add a Windows Firewall rule for TCP 8090 that only allows your local subnet. There is **no API key** (`--no-api-key`), so never expose the port to the internet.
@@ -232,12 +283,14 @@ The top card pulls in hot air from the backplate of the card below.
 | Symptom | Fix |
 |---|---|
 | Launcher says "GPU n already has … MiB in use" | Close or unload whatever holds VRAM (LM Studio, games, browsers with GPU acceleration), then start again. |
-| Server exits during start with a CUDA out-of-memory error | Something else took VRAM, or `FNX_PF_ROWS` was raised. Keep `FNX_PF_ROWS=2048` with the 1M pool. |
+| `fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)` | You pointed `--native` at the stock UD-Q6_K shard 1. Run `conv_emb.py` (step 4a) and point the config at `models\qwen4-q6k-embq8\...`. |
+| Server exits during start with a CUDA out-of-memory error, or GPU vision fails to start | Something else took VRAM, GPU vision did not fit, or `FNX_PF_ROWS` was raised. Keep `FNX_PF_ROWS=2048` with the 1M pool. Switch to `dual-q6-1m-vision-cpu.json`. If a card is still under 200 MB free, set `--batch 1`, then a shorter context. |
+| nvidia-smi shows under 200 MB free on a card after load | Stop. Fall back in this order: CPU vision config, `--batch 1`, shorter context. The engine log's `VRAM free 0` on the vision card is not this check. |
 | `FNX_PF_ROWS: a multiple of 16 from 16 to 8192` | Fix the value in the config. |
 | `context full` / `the K/V pool is full` | The prompt plus `max_tokens` is over 1,048,576 tokens. Trim the prompt. |
 | Decode is ~15% slower than the tables | Check the memory clock under load. Set "CUDA – Force P2 State" to **Off** in the NVIDIA driver profile (nvidiaProfileInspector), and check that any vendor tuning app (e.g. Alienware Command Center) actually applied its clocks. |
 | Long-context decode looks like the "stock" column | Make sure `FNX_QSA_V1` isn't set and you're running the exe you just built. |
-| Images are slow | The CPU encoder takes ~3 s for 300 image tokens and ~30 s for ~2,000. Lower `vision.max_tokens` or raise `vision.threads`. |
-| An agent client gets empty answers or ignores the thinking level | Use the contrib `chat_template.jinja` in the tokenizer folder (step 4b). |
-| Returning to an old conversation re-reads it | The conversation cache (16 GiB) evicted it. Raise `--conversation-cache-mib` if you have the RAM. |
+| Images are slow | Confirm the launcher printed `GPU vision` and the config has `"gpu": true` plus the CUDA encoder path. CPU encode of a typical photo is tens of seconds. Lower `vision.max_tokens` or raise `vision.threads` on the CPU path. |
+| An agent client gets empty answers or ignores the thinking level | Use the contrib `chat_template.jinja` in the tokenizer folder (step 4c). |
+| Returning to an old conversation re-reads it | The conversation cache (16 GiB) evicted it. `--batch 2` lets a second request run without taking the first slot. Raise `--conversation-cache-mib` if you have the RAM. |
 | `'cmake' is not recognized` / ninja not found | Run the build from a fresh cmd window after installing them, or add them to PATH. |

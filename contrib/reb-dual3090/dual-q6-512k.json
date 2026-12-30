@@ -2,19 +2,19 @@
     "exe":  "C:/strata/bld-split/src/split/strata-split-2.exe",
     "args":  [
                  "--native",
-                 "C:/strata/models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+                 "C:/strata/models/qwen4-q6k-embq8/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
                  "--mtp",
-                 "C:/strata/models/mtp-rt-sfnx",
+                 "C:/strata/models/mtp-rt-sfnx-1207",
                  "--draft-vocab",
-                 "C:/strata/models/mtp-rt-sfnx/draft_vocab.bin",
+                 "C:/strata/models/mtp-rt-sfnx-1207/draft_vocab.bin",
                  "--max-context",
                  "524288",
                  "--spec",
                  "4",
                  "--conversation-cache-mib",
-                 "2048",
+                 "10240",
                  "--batch",
-                 "1"
+                 "2"
              ],
     "env":  {
                 "FNX_MTP_EXPERTS":  "q4_0",
@@ -31,5 +31,6 @@
                 0,
                 1
             ],
+    "reasoning_effort":  "medium",
     "reasoning_loop_recovery":  "wrap"
 }

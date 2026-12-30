@@ -1,10 +1,40 @@
 # Benchmarks
 
 All numbers were measured on the reference machine (see [specs.json](../specs.json)): 2 × RTX 3090 24 GB (+250 MHz VRAM overclock) on PCIe 4.0 x8 each, i9-11900KF,
-64 GB DDR4-3400, Windows 11 26H2, driver 617.24, CUDA 13.3. Model: Qwen4-35B-A3B **UD-Q6_K_XL** (Unsloth), int8 K/V, MTP K=4 + lookup,
-`--batch 1`, greedy (temperature 0). Every number here was copied from a log. The source is named under each table.
+64 GB DDR4-3400, Windows 11 26H2, driver 617.24, CUDA 13.3. Every number here was copied from a log. The source is named under each table.
 
-## 1. QSA kernels: stock vs. this build (Dec 16, 2026)
+The recommended live setup (from Dec 29, 2026) is Unsloth Dynamic v3.5 **UD-Q6_K** with a Q8_0 token embedding, `--batch 2`, and GPU vision.
+Sections 1–5 below are the earlier **UD-Q6_K_XL**, `--batch 1`, CPU-vision runs from Dec 15–16, 2026. They are kept as measured.
+
+## 0. Dec 29, 2026: UD-Q6_K vs UD-Q6_K_XL, batch 2, GPU vision
+
+2 × RTX 3090, +250 MHz memory, 1M context, int8 K/V, MTP K=4, greedy, thinking off, 256 output tokens.
+
+| Prompt | Model | Prefill tok/s | Decode tok/s | Draft accept |
+|---|---|---:|---:|---:|
+| ~1K | Q6_K_XL | 2,961 | 257.9 | 0.500 |
+| ~1K | Q6_K v3.5 | 2,971 | 268.4 | 0.502 |
+| ~64K | Q6_K_XL | 5,942 | 253.3 | 0.510 |
+| ~64K | Q6_K v3.5 | 6,033 | 240.5 | 0.470 |
+| ~256K | Q6_K_XL | 5,240 | 211.6 | 0.538 |
+| ~256K | Q6_K v3.5 | 5,318 | 227.2 | 0.551 |
+
+VRAM free at startup (engine log, before GPU vision is counted on the vision card): Q6_K_XL batch 2 **456 / 456 MiB**; Q6_K batch 2 **998 / 998 MiB**.
+With GPU vision the engine line can read `VRAM free 0 / 998 MiB`. After the vision process is up, check nvidia-smi: each card needs at least 200 MB free.
+
+Five coding tasks: both quants passed 5/5. Reasoning tokens in that short test were 12,673 (XL) vs 7,382 (Q6_K). Two later real agent runs did **not** reproduce a reasoning drop (per-call reasoning 2,369 vs 2,657).
+
+Vision: a cat image took **2.5 s** end-to-end on the GPU vs **39.7 s** on the CPU. In real agent runs the median per image was **19.8 s** (CPU) → **6.5 s** (GPU).
+
+### Tried and rejected (Dec 29, 2026)
+
+| Knob | Result |
+|---|---|
+| `FNX_ONEHOP=2` | No per-round gain, and the output changed. |
+| `--spec 6` / `--spec 8` | Identical output, no gain; code about 6% slower. |
+| `FNX_PFX_ATTN_I8=1` | Prefill +6.5–8.1%, but greedy output diverged. |
+
+## 1. QSA kernels: stock vs. this build (Dec 16, 2026, UD-Q6_K_XL, batch 1)
 
 Same exe, same 1M config (`FNX_PF_ROWS=2048`). "Stock" is the same build run with `FNX_QSA_V1=1`, which switches back to the original kernels.
 
@@ -92,5 +122,5 @@ Conversation switch at 450K: original build 1.82 s, 1M pool 2.19 s.
 - **Upstream Strata** (Niko1221/Strata at merge base `781d7d55a`) had no Qwen4-35B-A3B port of its two-card split engine. That port is commit
   `89ddad2c0` in this fork, so there's no upstream two-card number to compare against.
 - **alesha-pro/qwen4-opt** (single RTX 3090) reports 288.8–319.6 tok/s decode with **UD-IQ4_XS** at up to 262,144 context. That's a smaller quant
-  on one card; see its README. This fork runs the larger **Q6_K_XL** at **4×** that context.
+  on one card; see its README. This fork runs **Q6_K** (and previously **Q6_K_XL**) at **4×** that context.
 - The "stock QSA" columns in section 1 are this fork with the original selection kernels, and they're the fairest same-hardware baseline.

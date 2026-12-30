@@ -1,5 +1,5 @@
 {
-  "measured": "2026-12-16 (read-only queries on the benchmark machine; no serial numbers collected)",
+  "measured": "2026-12-16 hardware inventory; 2026-12-29 live run numbers (read-only queries on the benchmark machine; no serial numbers collected)",
   "system": {
     "vendor": "Alienware",
     "model": "Aurora R12",
@@ -99,16 +99,34 @@
   },
   "model": {
     "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-    "quant": "UD-Q6_K_XL",
+    "quant": "UD-Q6_K",
+    "quant_note": "Unsloth Dynamic v3.5. Recommended. Served model id remains qwen4-35b-a3b-q6kxl-dual3090-1m for client compatibility.",
+    "hf_folder": "UD-Q6_K/",
     "files": {
-      "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": 30450999392,
-      "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": 21760487616,
+      "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": 29186981984,
+      "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": 21760487616,
       "mmproj-F16.gguf": 899283200
+    },
+    "sha256": {
+      "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745",
+      "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    },
+    "converted_shard1_bytes": 29310148704,
+    "embedding_conversion": "conv_emb.py re-encodes only token_embd.weight from Q6_K to Q8_0; relative RMSE about 0.5%",
+    "alternative_quant": {
+      "quant": "UD-Q6_K_XL",
+      "hf_folder": "UD-Q6_K_XL/",
+      "note": "Previous recommended quant. Already has a Q8_0 embedding. Pair with CPU vision.",
+      "files": {
+        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": 30450999392,
+        "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": 21760487616
+      }
     },
     "mtp_source": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (Unsloth's Dec 7, 2026 update)"
   },
   "build": {
     "cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_Q4=ON -DSTRATA_SPLIT_DF2=OFF -DSTRATA_SPLIT_ARCH=86 -DSTRATA_BUILD_TESTS=OFF",
+    "vision_cuda_cmake_flags": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_PORTABLE=OFF",
     "cache_defaults_seen": {
       "STRATA_SPLIT_CARDS": "2",
       "STRATA_SPLIT_PF_JOB": "64",
@@ -121,14 +139,42 @@
   },
   "run": {
     "max_context": 1048576,
-    "kv": "int8, 1,048,896 positions",
-    "batch": 1,
+    "kv": "int8, 1,047,936 positions free at --batch 2 (1,048,896 at the Dec 16 --batch 1 config)",
+    "batch": 2,
+    "batch_note": "Two slots, about 64 MiB extra per card. --batch 1 is fine if the VRAM is needed.",
     "spec": "MTP K=4 + lookup 15",
     "conversation_cache_mib": 16384,
     "FNX_PF_ROWS": 2048,
-    "vram_free_after_load_mib": [
+    "vision": {
+      "default": "GPU",
+      "cuda_device": 0,
+      "cuda_device_note": "Put vision on the card that is not driving the display.",
+      "encoder_vram": "about 1.2-1.5 GB on one card (1156 MiB warm at 4096 image tokens, 1484 MiB dedicated peak)",
+      "cpu_fallback_config": "contrib/reb-dual3090/dual-q6-1m-vision-cpu.json"
+    },
+    "vram_check": "After the engine and vision process are both loaded, each card must show at least 200 MB free in nvidia-smi. The engine VRAM free line can read 0 on the vision card with GPU vision; that is expected.",
+    "engine_vram_free_after_load_mib_before_vision": [
+      998,
+      998
+    ],
+    "dec16_q6kxl_batch1_vram_free_after_load_mib": [
       520,
       484
     ]
+  },
+  "benchmarks_2026_12_29": {
+    "decode_tok_s": {
+      "q6k_1k": 268.4,
+      "q6k_64k": 240.5,
+      "q6k_256k": 227.2,
+      "q6kxl_1k": 257.9,
+      "q6kxl_64k": 253.3,
+      "q6kxl_256k": 211.6
+    },
+    "vision_cat_image_s": {
+      "gpu": 2.5,
+      "cpu": 39.7
+    },
+    "reasoning_note": "Short coding test: 12673 reasoning tokens (XL) vs 7382 (Q6_K). Two later real agent runs did not reproduce a reasoning drop (per-call 2369 vs 2657)."
   }
 }

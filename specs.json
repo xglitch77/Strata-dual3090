@@ -1,5 +1,5 @@
 {
-  "measured": "2026-12-16 hardware inventory; 2026-12-29 live run numbers (read-only queries on the benchmark machine; no serial numbers collected)",
+  "measured": "2026-12-16 hardware inventory; 2026-12-29 live run numbers; 2026-12-31 short-prompt latency (read-only queries on the benchmark machine; no serial numbers collected)",
   "system": {
     "vendor": "Alienware",
     "model": "Aurora R12",
@@ -145,6 +145,9 @@
     "spec": "MTP K=4 + lookup 15",
     "conversation_cache_mib": 16384,
     "FNX_PF_ROWS": 2048,
+    "FNX_SHORT_PF_MAX": 128,
+    "FNX_CKPT_MIN": 256,
+    "short_prompt_note": "Engine defaults. FNX_SHORT_PF_MAX=0 disables the graph-captured short-prompt path. FNX_CKPT_MIN=0 restores last-turn checkpoints on every prompt.",
     "vision": {
       "default": "GPU",
       "cuda_device": 0,
@@ -176,5 +179,42 @@
       "cpu": 39.7
     },
     "reasoning_note": "Short coding test: 12673 reasoning tokens (XL) vs 7382 (Q6_K). Two later real agent runs did not reproduce a reasoning drop (per-call 2369 vs 2657)."
+  },
+  "benchmarks_2026_12_31": {
+    "setup": "UD-Q6_K embQ8, 1M context, int8 KV, MTP, --batch 2, GPU vision; 10 streaming requests, temperature 0, short prompts",
+    "ttft_ms_back_to_back_p0": {
+      "before": 120.1,
+      "after": 45.2,
+      "after_range": [40.8, 57.3]
+    },
+    "first_answer_token_ms_back_to_back": {
+      "before": 120.2,
+      "after": 106.4
+    },
+    "total_request_ms_back_to_back": {
+      "before": 174.0,
+      "after": 120.1
+    },
+    "engine_prompt_read_ms_25_34_tokens": {
+      "before": "106-154",
+      "after": "34-50"
+    },
+    "ttft_ms_spaced_4s_p8_wake": {
+      "before": 412.1,
+      "after": 299.0
+    },
+    "total_request_ms_spaced_4s": {
+      "before": 567.3,
+      "after": 379.4
+    },
+    "long_prompt_10123": {
+      "before_read_ms": 1818,
+      "before_decode_tok_s": 307.7,
+      "after_read_ms": 1743,
+      "after_decode_tok_s": 307.2
+    },
+    "greedy_bit_exact": "4/4 content and reasoning vs the previous build",
+    "production_ttft_median_ms": 43.6,
+    "p8_idle_note": "After about 4 s idle both 3090s drop to P8 (210 MHz core / 405 MHz memory), adding roughly 250 ms to the next request. Driver power-state behaviour, unchanged by the short-prompt path. Prefer maximum performance is optional and not the default."
   }
 }

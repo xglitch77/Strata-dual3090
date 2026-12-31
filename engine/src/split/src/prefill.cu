@@ -1300,6 +1300,30 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    if (tokens.empty()) return;
+    static const int short_max = (int) env_int("FNX_SHORT_PF_MAX", 128);
+    if (!df2_ && !warming_ && short_max > 0 && (int) tokens.size() <= short_max) {
+        const size_t nt = tokens.size();
+        if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
+        const auto t_sp = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < nt; i += (size_t) MAXT) {
+            const int T = (int) std::min<size_t>((size_t) MAXT, nt - i);
+            const int pos0 = pos_;
+            std::vector<int> chunk(tokens.begin() + (std::ptrdiff_t) i, tokens.begin() + (std::ptrdiff_t) (i + (size_t) T));
+            window(chunk);
+            if (mtp_) {
+                std::vector<int> next(tokens.begin() + (std::ptrdiff_t) (i + 1), tokens.begin() + (std::ptrdiff_t) (i + (size_t) T));
+                next.push_back(i + (size_t) T < nt ? tokens[i + (size_t) T] : after);
+                draft(T, true, 0, next, pos0);
+            }
+            if (on_prefill_chunk) on_prefill_chunk((int) (i + (size_t) T));
+        }
+        static const bool timing = env_flag("FNX_PF_TIMING");
+        if (timing)
+            std::fprintf(stderr, "prefill short-window at %d: %zu rows in %.1f ms\n",
+                         pos_ - (int) nt, nt, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sp).count());
+        return;
+    }
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);

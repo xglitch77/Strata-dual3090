@@ -4,7 +4,29 @@ All numbers were measured on the reference machine (see [specs.json](../specs.js
 64 GB DDR4-3400, Windows 11 26H2, driver 617.24, CUDA 13.3. Every number here was copied from a log. The source is named under each table.
 
 The recommended live setup (from Dec 29, 2026) is Unsloth Dynamic v3.5 **UD-Q6_K** with a Q8_0 token embedding, `--batch 2`, and GPU vision.
+From Dec 31, 2026 the engine also takes a short-prompt fast path (`FNX_SHORT_PF_MAX`, default 128) and skips the last-turn checkpoint on prompts shorter than `FNX_CKPT_MIN` (default 256). Section 0a is that latency measurement.
 Sections 1–5 below are the earlier **UD-Q6_K_XL**, `--batch 1`, CPU-vision runs from Dec 15–16, 2026. They are kept as measured.
+
+## 0a. Dec 31, 2026: short-prompt latency (UD-Q6_K, batch 2, GPU vision)
+
+2 × RTX 3090, +250 MHz memory, 1M context, int8 K/V, MTP K=4, `--batch 2`, GPU vision. Ten streaming requests, temperature 0, short prompts such as `Say hi.`
+
+Prompt segments of at most `FNX_SHORT_PF_MAX` tokens (default 128) go through the CUDA-graph `window()` + `draft()` path in 16-row chunks. `FNX_CKPT_MIN` (default 256) skips the last-turn checkpoint on shorter prompts. Set either variable to `0` to restore the previous path.
+
+| Case | Metric | Before | After |
+|---|---|---:|---:|
+| Back-to-back (GPUs at P0) | time to first token | 120.1 ms (57.1–165.0) | **45.2 ms (40.8–57.3)** |
+| Back-to-back | first answer token | 120.2 ms | **106.4 ms** |
+| Back-to-back | total request | 174.0 ms | **120.1 ms** |
+| Back-to-back | engine prompt read, 25–34 tokens | 106–154 ms | **34–50 ms** |
+| Spaced 4 s apart (GPUs waking from P8) | time to first token | 412.1 ms | **299.0 ms** |
+| Spaced 4 s | total request | 567.3 ms | **379.4 ms** |
+| ~10,123-token prompt | read / decode | 1,818 ms / 307.7 tok/s | 1,743 ms / 307.2 tok/s (no regression) |
+
+Greedy outputs were **4/4 bit-exact** (content and reasoning) against the previous build. GPU vision still works. VRAM is unchanged. After the production switch, short-prompt TTFT median was **43.6 ms**.
+*Source: Dec 31, 2026 measurement on the reference machine (10 streaming requests, temperature 0).*
+
+After about 4 s idle both 3090s drop to **P8** (210 MHz core / 405 MHz memory). That adds roughly **250 ms** to the next request. It is driver power-state behaviour and is unchanged by this path. Users who want the cards held in a higher P-state can set the NVIDIA "Prefer maximum performance" power setting, at the cost of idle power. That setting is not the default.
 
 ## 0. Dec 29, 2026: UD-Q6_K vs UD-Q6_K_XL, batch 2, GPU vision
 

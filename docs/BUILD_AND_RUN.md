@@ -211,6 +211,11 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
 - `--batch 2`: two slots, about 64 MiB extra per card. A second request can run without evicting the first conversation's cache. `--batch 1` is fine if you need that VRAM back.
 - `reasoning_effort`: the default thinking level when a client doesn't send one.
 - `reasoning_loop_recovery`: `"wrap"` is set in this 1M config, and in the other dual Qwen4 templates in `contrib/reb-dual3090/`. Qwen4 long-context thinking-block loop detection and this mode are included, ported from upstream PRs #8215, #9411, and #9103. When the thinking repeats whole passages, the server closes it with a short wrap-up on the same KV prefix and lets the answer continue. Thinking that does not repeat is not cut.
+- Short-prompt knobs (engine defaults; they do not need to be in the JSON):
+  - `FNX_SHORT_PF_MAX` (default **128**): a prompt segment of at most this many tokens is read with the CUDA-graph `window()` + `draft()` path in 16-row chunks. Set `0` to disable and always use the batched prefill path. DFlash-2 mode and graph warmup skip this path.
+  - `FNX_CKPT_MIN` (default **256**): the last-turn checkpoint is taken only when that message boundary is at token index ≥ this value. Shorter prompts skip the extra prefill split and the recurrent-state copy. Set `0` to restore the old behaviour (checkpoint every last turn). Multi-turn caching for prompts of 256 tokens and longer is unchanged.
+  - `FNX_PF_TIMING=1`: optional stderr lines for short-window prefill time and a session-read breakdown (`setup`, `prefill`, `ckpt`, `total`).
+- After about 4 s idle both 3090s drop to P8 (210 MHz core / 405 MHz memory), which adds roughly 250 ms to the next request. That is driver power-state behaviour. Users may choose the NVIDIA "Prefer maximum performance" power setting at the cost of idle power; it is not the default.
 
 ### Which config to use
 
@@ -289,6 +294,7 @@ The top card pulls in hot air from the backplate of the card below.
 | `FNX_PF_ROWS: a multiple of 16 from 16 to 8192` | Fix the value in the config. |
 | `context full` / `the K/V pool is full` | The prompt plus `max_tokens` is over 1,048,576 tokens. Trim the prompt. |
 | Decode is ~15% slower than the tables | Check the memory clock under load. Set "CUDA – Force P2 State" to **Off** in the NVIDIA driver profile (nvidiaProfileInspector), and check that any vendor tuning app (e.g. Alienware Command Center) actually applied its clocks. |
+| Short-prompt first token is ~300 ms after a few seconds idle | Both cards drop to P8 after ~4 s idle (210 MHz core / 405 MHz memory), which adds roughly 250 ms. Back-to-back requests with the GPUs at P0 measured ~45 ms TTFT on Dec 31, 2026. This is driver power-state behaviour. |
 | Long-context decode looks like the "stock" column | Make sure `FNX_QSA_V1` isn't set and you're running the exe you just built. |
 | Images are slow | Confirm the launcher printed `GPU vision` and the config has `"gpu": true` plus the CUDA encoder path. CPU encode of a typical photo is tens of seconds. Lower `vision.max_tokens` or raise `vision.threads` on the CPU path. |
 | An agent client gets empty answers or ignores the thinking level | Use the contrib `chat_template.jinja` in the tokenizer folder (step 4c). |

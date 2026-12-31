@@ -215,6 +215,7 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
   - `FNX_SHORT_PF_MAX` (default **128**): a prompt segment of at most this many tokens is read with the CUDA-graph `window()` + `draft()` path in 16-row chunks. Set `0` to disable and always use the batched prefill path. DFlash-2 mode and graph warmup skip this path.
   - `FNX_CKPT_MIN` (default **256**): the last-turn checkpoint is taken only when that message boundary is at token index ≥ this value. Shorter prompts skip the extra prefill split and the recurrent-state copy. Set `0` to restore the old behaviour (checkpoint every last turn). Multi-turn caching for prompts of 256 tokens and longer is unchanged.
   - `FNX_PF_TIMING=1`: optional stderr lines for short-window prefill time and a session-read breakdown (`setup`, `prefill`, `ckpt`, `total`).
+  - `FNX_IDX_ONCE=1` (default off): convert QSA indexer bf16 weights to f32 once per attention layer per prefill pass, reusing the existing scratch. Bit-exact vs the per-chunk conversion. See [docs/experiments/FNX_IDX_ONCE.md](experiments/FNX_IDX_ONCE.md).
 - After about 4 s idle both 3090s drop to P8 (210 MHz core / 405 MHz memory), which adds roughly 250 ms to the next request. That is driver power-state behaviour. Users may choose the NVIDIA "Prefer maximum performance" power setting at the cost of idle power; it is not the default.
 
 ### Which config to use

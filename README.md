@@ -40,7 +40,7 @@ The recommended weights are Unsloth Dynamic v3.5 **UD-Q6_K**. The 1M / 8K / 512K
 | GPU vision vs CPU vision (Dec 29) | cat image **2.5 s** GPU vs **39.7 s** CPU; agent-run median **6.5 s** vs **19.8 s** per image |
 | Peak temps (Dec 16 long prefills) | GPU0 core 83 °C, hotspot 96 °C, **memory junction 108 °C**; GPU1 62 / 76 / 92 °C |
 
-The Dec 16 QSA table (stock kernels vs this build, Q6_K_XL, batch 1) is unchanged in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+The Dec 16 QSA table (stock kernels vs this build, Q6_K_XL, batch 1) is unchanged in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). A later static performance review (ranked findings, no new live numbers) is in [docs/PERFORMANCE_REVIEW.md](docs/PERFORMANCE_REVIEW.md).
 
 ### 🖥️ The test machine
 

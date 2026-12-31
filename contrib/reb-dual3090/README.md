@@ -37,3 +37,4 @@ Short-prompt defaults (engine, not required in the JSON): `FNX_SHORT_PF_MAX=128`
 - `data/draft_vocab.bin`: the 40,525-id MTP draft vocabulary the benchmarks used (copy it into the folder `mtp_rt_sfnx.py` writes).
 - Paths default to `C:\strata`; set `STRATA_ROOT` for another folder (the JSON configs hold absolute paths: edit them to match).
 - Launchers bind `127.0.0.1`. They print the vision mode from the config's `vision.gpu`.
+- Performance review and A/B matrix (static analysis, no live numbers): [docs/PERFORMANCE_REVIEW.md](../../docs/PERFORMANCE_REVIEW.md). Helper: `abtest-perf.ps1`.

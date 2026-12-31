@@ -181,6 +181,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-Strata
 | `FNX_SHORT_PF_MAX` | not set (=128) | `0` or a positive token count | Prompt segments of at most this many tokens use the graph-captured `window()` + `draft()` path. `0` disables it. |
 | `FNX_CKPT_MIN` | not set (=256) | `0` or a token index | Last-turn checkpoints below this index are skipped. `0` restores the old behaviour. |
 | `FNX_PF_TIMING` | not set | `1` | Logs short-window prefill time and a session-read breakdown. |
+| `FNX_MOE_SM86` | not set (=0) | `0`, `1` | `1` = bit-exact sm_86 Q6_K expert decode (shared-memory staging, weights reused across the verify rows). Default off. See `docs/experiments/FNX_MOE_SM86.md`. |
 | `CUDA_VISIBLE_DEVICES` | `0,1` (launcher) | | Both 3090s, in bus order. |
 
 ## What not to do

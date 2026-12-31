@@ -1994,11 +1994,12 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      max_new: int | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        entry = [plen, time.monotonic(), new, prompt, cancel, max_new]  # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL; max_new for STRATA_SOLO_KEEP)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2232,15 +2233,79 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    SOLO_KEEP_MAXWAIT_MS_DEFAULT = 3000  # side request wait before STRATA_SOLO_KEEP falls back to STOP + batch
+
+    @staticmethod
+    def _solo_keep_n() -> int:
+        """STRATA_SOLO_KEEP=<N>: 0 / unset / off keeps today's solo STOP.  A positive N is the short-request threshold."""
+        raw = (os.environ.get("STRATA_SOLO_KEEP") or "").strip()
+        if not raw or raw.lower() in ("0", "off", "false", "no"):
+            return 0
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+
+    @classmethod
+    def _solo_keep_maxwait_s(cls) -> float | None:
+        """Seconds a short waiter may hold the solo stream.  Unset: 3 s.  0 or negative: no cap (wait until DONE)."""
+        raw = os.environ.get("STRATA_SOLO_KEEP_MAXWAIT_MS")
+        if raw is None or str(raw).strip() == "":
+            return cls.SOLO_KEEP_MAXWAIT_MS_DEFAULT / 1000.0
+        try:
+            ms = int(str(raw).strip())
+        except ValueError:
+            return cls.SOLO_KEEP_MAXWAIT_MS_DEFAULT / 1000.0
+        if ms <= 0:
+            return None
+        return ms / 1000.0
+
+    @staticmethod
+    def _waiter_is_short_side(entry, n: int) -> bool:
+        """A waiter is a side request when its prompt or its max_new is below N.
+
+        Hermes titles and approval checks are short in both.  Compaction / memory passes often carry a long
+        prompt and a bounded max_tokens, so max_new < N still catches them.  A second full chat usually has a
+        long prompt and a large (or unlimited, context-sized) max_new, so it still preempts.  An unset
+        max_tokens becomes the remaining context, so that request is short only when its prompt is below N.
+        The waiter's original max_new is stored on the wait entry; a missing value is not treated as short."""
+        if n <= 0 or not entry:
+            return False
+        plen = int(entry[0])
+        max_new = entry[5] if len(entry) > 5 else None
+        if plen < n:
+            return True
+        return isinstance(max_new, int) and not isinstance(max_new, bool) and 0 < max_new < n
+
+    def _solo_keep_holds_locked(self) -> bool:
+        """Caller holds slot_cv.  True when every waiter is a short side request still inside the max-wait cap."""
+        n = self._solo_keep_n()
+        if n <= 0 or self.waiting <= 0 or not self.wait_lens:
+            return False
+        cap = self._solo_keep_maxwait_s()
+        now = time.monotonic()
+        for entry in self.wait_lens:
+            if not self._waiter_is_short_side(entry, n):
+                return False
+            if cap is not None and now - float(entry[1]) >= cap:
+                return False
+        return True
+
+    def _solo_keep_holds(self) -> bool:
+        with self.slot_cv:
+            return self._solo_keep_holds_locked()
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
-        its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
-        slot's own BT lines until BDONE.  Several requests run at once; the control lines (prompt reading, admission)
-        are taken one request at a time - and a long prompt read gives way at a chunk boundary to a waiting request
-        with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
-        A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
-        admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+        its prompt + what it generated: the engine reuses that prefix).  STRATA_SOLO_KEEP=<N> (off unless set) keeps
+        that solo stream when every waiter is a short side request (prompt or max_new below N) and none has waited
+        STRATA_SOLO_KEEP_MAXWAIT_MS; the side request then runs after this one ends, or the wait falls back to STOP.
+        Otherwise: BGEN into a free slot, then the slot's own BT lines until BDONE.  Several requests run at once; the
+        control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
+        at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
+        waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: the solo
+        request is STOPped and read to its DONE, an admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
@@ -2278,7 +2343,8 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None,
+                                           max_new=int(max_new))
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2299,13 +2365,14 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), max_new=int(max_new))
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
+                    # STRATA_SOLO_KEEP: a short waiter does not keep this request off the solo path
+                    alone = not any(self.slot_busy) and (self.waiting == 0 or self._solo_keep_holds_locked())
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
@@ -2337,12 +2404,38 @@ class StrataEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
+                    keep_said, fell_said = [False], [False]
+
                     def others():
+                        # Default: any waiter STOPs the solo stream so both requests share batch slots.
+                        # STRATA_SOLO_KEEP: a short waiter stays queued; the solo MTP stream is not STOPped
+                        # until the waiter is long, the max-wait cap expires, or this request ends.
+                        hold = fallback = False
+                        waiting = 0
                         with self.slot_cv:
-                            return self.waiting > 0
+                            waiting = self.waiting
+                            if waiting > 0 and self._solo_keep_holds_locked():
+                                hold = True
+                            elif waiting > 0 and self._solo_keep_n() > 0:
+                                fallback = True
+                        if hold:
+                            if not keep_said[0]:
+                                keep_said[0] = True
+                                print("[strata] solo-keep: a short side request is waiting; the solo stream continues",
+                                      flush=True)
+                            return False
+                        if fallback and keep_said[0] and not fell_said[0]:
+                            fell_said[0] = True
+                            print("[strata] solo-keep: max wait reached or a long request arrived; "
+                                  "falling back to STOP and batch slots", flush=True)
+                        return waiting > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
+                        # A keepable side request must not BYIELD the solo prefill: that would park the main
+                        # prompt in a slot and take it off the solo MTP path before decode even starts.
+                        if self._solo_keep_holds():
+                            return
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
@@ -2436,7 +2529,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), max_new=int(max_new))
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -2449,7 +2542,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, max_new=int(max_new))
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's

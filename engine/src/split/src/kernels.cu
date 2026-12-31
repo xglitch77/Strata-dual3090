@@ -765,6 +765,9 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
 
 #include "attn_prompt.cuh"
 #include "attn_prompt_i8.cuh"
+#if FNX_KPART == 5
+#include "attn_decode_tc.cuh"
+#endif
 #include "topk.cuh"
 
 // ---------------------------------------------------------------- PLE block
@@ -1420,6 +1423,112 @@ size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN *
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
+namespace {
+// FNX_ATTN_TC: 0 (default) = CUDA-core k_attn_part; 1 = tensor-core k_attn_part_tc; 2 = both, log max abs diff of
+// the split partials on eager launches. HIP and arch < 80 ignore 1 and 2 and keep the CUDA-core kernel.
+int attn_tc_mode() {
+    static const int m = [] {
+        const long long v = env_int("FNX_ATTN_TC", 0);
+        if (v < 0 || v > 2)
+            throw std::runtime_error("FNX_ATTN_TC: 0 (off), 1 (tensor-core decode attention), or 2 (compare both)");
+        return (int) v;
+    }();
+    return m;
+}
+int attn_tc_cmp_n() {
+    static const int n = (int) env_int("FNX_ATTN_TC_CMP_N", 32);
+    return n < 0 ? 0 : n;
+}
+
+void launch_attn_part_cuda(const float* qg, const __half* kc, const __half* vc, const KvPages& g, float* acc, AttPart* mz, const int* pos0,
+                           const int* cells, const int* n_cells, int card, LaneRows lr, int T, cudaStream_t s) {
+    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, card, lr);
+}
+
+void launch_attn_part_tc(const float* qg, const __half* kc, const __half* vc, const KvPages& g, float* acc, AttPart* mz, const int* pos0,
+                         const int* cells, const int* n_cells, int card, LaneRows lr, int T, cudaStream_t s) {
+#if !FNX_HIP && FNX_ARCH >= 80
+    static bool attr[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr[dev]) {
+        cudaFuncSetAttribute(k_attn_part_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) AD_SMEM);
+        cudaGetLastError();
+        attr[dev] = true;
+    }
+    k_attn_part_tc<<<dim3(ATT_SPLITS, T, NKVH), AD_THREADS, AD_SMEM, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells,
+                                                                          card, lr);
+#else
+    launch_attn_part_cuda(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, card, lr, T, s);
+#endif
+}
+
+// acc / mz of T rows. mode 2: tensor-core into scratch, copy aside, CUDA-core into scratch, diff, restore tensor-core
+// partials so the combine sees the opt-in path. Compare is skipped while the stream is capturing (graphs cannot
+// cudaMalloc or D2H); set FNX_CAPTURE_AFTER high so the first windows run eagerly.
+void launch_attn_part(const float* qg, const __half* kc, const __half* vc, const KvPages& g, float* acc, AttPart* mz, const int* pos0,
+                      const int* cells, const int* n_cells, int card, LaneRows lr, int T, cudaStream_t s) {
+    const int mode = attn_tc_mode();
+#if !FNX_HIP && FNX_ARCH >= 80
+    if (mode == 0) {
+        launch_attn_part_cuda(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, card, lr, T, s);
+        return;
+    }
+    launch_attn_part_tc(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, card, lr, T, s);
+    if (mode != 2) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess) {
+        cudaGetLastError();
+        cap = cudaStreamCaptureStatusNone;
+    }
+    static bool hinted = false;
+    if (!hinted) {
+        hinted = true;
+        std::fprintf(stderr, "fnx: FNX_ATTN_TC=2 compares tensor-core vs CUDA-core decode attention on eager launches; "
+                             "set FNX_CAPTURE_AFTER=100000 so the first windows are not captured\n");
+    }
+    if (cap != cudaStreamCaptureStatusNone) return;
+    static int step = 0;
+    if (step >= attn_tc_cmp_n()) return;
+    const int n_acc = T * NQH * ATT_SPLITS * HD;
+    const int n_mz = T * NQH * ATT_SPLITS;
+    static float* cmp_acc[64] = {};
+    static AttPart* cmp_mz[64] = {};
+    static float* cmp_out[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return;
+    if (!cmp_acc[dev]) {
+        if (cudaMalloc(&cmp_acc[dev], (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&cmp_mz[dev], (size_t) ATT_ROWS * NQH * ATT_SPLITS * sizeof(AttPart)) != cudaSuccess ||
+            cudaMalloc(&cmp_out[dev], 3 * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "fnx: FNX_ATTN_TC=2: compare buffers failed to allocate; tensor-core path kept\n");
+            cmp_acc[dev] = reinterpret_cast<float*>(1);   // mark failed so we do not retry every step
+            return;
+        }
+    }
+    if (cmp_acc[dev] == reinterpret_cast<float*>(1)) return;
+    cudaMemcpyAsync(cmp_acc[dev], acc, (size_t) n_acc * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(cmp_mz[dev], mz, (size_t) n_mz * sizeof(AttPart), cudaMemcpyDeviceToDevice, s);
+    launch_attn_part_cuda(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, card, lr, T, s);
+    cudaMemsetAsync(cmp_out[dev], 0, 3 * sizeof(float), s);
+    k_attn_part_diff<<<32, 256, 0, s>>>(cmp_acc[dev], acc, n_acc, cmp_mz[dev], mz, n_mz, cmp_out[dev]);
+    cudaMemcpyAsync(acc, cmp_acc[dev], (size_t) n_acc * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(mz, cmp_mz[dev], (size_t) n_mz * sizeof(AttPart), cudaMemcpyDeviceToDevice, s);
+    float h[3] = {};
+    cudaStreamSynchronize(s);
+    cudaMemcpy(h, cmp_out[dev], 3 * sizeof(float), cudaMemcpyDeviceToHost);
+    std::fprintf(stderr, "fnx: FNX_ATTN_TC compare step %d T=%d max|dAcc|=%.6g max|dM|=%.6g max|dZ|=%.6g\n", step, T, h[0], h[1],
+                 h[2]);
+    ++step;
+#else
+    (void) mode;
+    launch_attn_part_cuda(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, card, lr, T, s);
+#endif
+}
+}  // namespace
+
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
           int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
     ring_call_check(call, "attn");
@@ -1430,7 +1539,7 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    launch_attn_part(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, ar.card, LaneRows{}, T, s);
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1442,9 +1551,8 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                       reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+    launch_attn_part(qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells,
+                     n_cells, card, lr, T, (cudaStream_t) st);
     ck_launch("attn lanes");
 }
 

@@ -2194,6 +2194,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 
 #endif
 #if FNX_KPART == 2
+#include "moe_q6k.cuh"   // FNX_MOE_SM86: Q6_K decode staged in shared memory, bit-exact with the stock dots
 namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
             void* st, int tt = 0) {
@@ -2206,7 +2207,12 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q6_K: moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;   // reb-dual3090
+        case T_Q6_K:   // reb-dual3090; FNX_MOE_SM86=1: bit-exact sm_86 kernel (moe_q6k.cuh)
+            if (moe_sm86_on() && q6k_layout_ok(w) && (down || w.ncols == N)) {
+                if (down) moe_down_q6k_launch(w, jobs, njobs, njobs_max, (const float*) in, (float*) out, s, T);
+                else gu_q6k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
+            } else moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            break;
         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<T_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q8_0: moe_launch<T_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
@@ -2255,7 +2261,11 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
     switch (A.type) {
         case T_Q4_K: gu_q4k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
-        case T_Q6_K: gu_sd_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;   // reb-dual3090
+        case T_Q6_K:   // reb-dual3090; FNX_MOE_SM86=1 keeps the shared expert in this launch
+            if (moe_sm86_on() && q6k_layout_ok(w) && w.ncols == N)
+                gu_q6k_launch(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            else gu_sd_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd);
+            break;
         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q4_0: gu_sd_launch<T_Q4_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_Q8_0: gu_sd_launch<T_Q8_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
@@ -2283,7 +2293,11 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
             }
             break;
         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q6_K: moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;   // reb-dual3090
+        case T_Q6_K:   // reb-dual3090; FNX_MOE_SM86=1: same bit-exact dots, weights staged once a row
+            if (moe_sm86_on() && q6k_layout_ok(w) && (down || w.ncols == N))
+                moe_q6k_launch_big(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            else moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            break;
         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<T_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<T_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;

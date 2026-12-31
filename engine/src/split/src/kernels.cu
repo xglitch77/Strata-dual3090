@@ -603,6 +603,164 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     }
 }
 
+// FNX_ATTN_VEC: same decode attention as k_attn_part, with the int8 K/V rows and their scales brought in as 16-byte
+// copies (cp.async on NVIDIA sm_80+, uint4 otherwise). Dequant stays int8 * f16 scale, and the Q.K fmaf order, online
+// softmax and P.V fmaf order are the scalar kernel's, so the partials match bit for bit. Host launches this only for
+// int8 K/V; f16 K/V stays on k_attn_part.
+namespace {
+constexpr int ATT_VEC_PIECES = HD / 16;
+static_assert(HD == 256 && KV8_GROUP == 32 && HD % 16 == 0 && (HD / KV8_GROUP) * (int) sizeof(__half) == 16,
+              "k_attn_part_vec: 16-byte K/V pieces and one 16-byte scale group row per KV head");
+
+__device__ __forceinline__ void attn_vec_copy16(void* dst, const void* src, bool ok) {
+#if !FNX_HIP && FNX_ARCH >= 80
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(src), "r"(ok ? 16 : 0));
+#else
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (ok) v = *reinterpret_cast<const uint4*>(src);
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+__device__ __forceinline__ void attn_vec_commit() {
+#if !FNX_HIP && FNX_ARCH >= 80
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void attn_vec_wait() {
+#if !FNX_HIP && FNX_ARCH >= 80
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
+
+// packed int8 rows [ATT_CH][HD] of this KV head, 16 bytes a piece; tail positions are zero-filled
+__device__ __forceinline__ void attn_vec_issue_rows(int8_t* dst, const __half* cache, const KvPages& g, int kvl, const int* cpos,
+                                                    int np, int i) {
+    const int8_t* base = reinterpret_cast<const int8_t*>(cache);
+#pragma unroll
+    for (int e = i; e < ATT_CH * ATT_VEC_PIECES; e += HD) {
+        const int pp = e / ATT_VEC_PIECES, pc = e % ATT_VEC_PIECES;
+        const bool ok = pp < np;
+        const size_t off = kvq_row(g, ok ? cpos[pp] : 0) + (size_t) kvl * HD + (size_t) pc * 16;
+        attn_vec_copy16(dst + pp * HD + pc * 16, ok ? base + off : base, ok);
+    }
+}
+// eight f16 scales of this KV head (16 bytes) per position
+__device__ __forceinline__ void attn_vec_issue_scales(__half* dst, const __half* cache, const KvPages& g, int kvl, const int* cpos,
+                                                      int np, int i) {
+    if (i >= ATT_CH) return;
+    const bool ok = i < np;
+    const __half* src = cache + kvq_scale(g, ok ? cpos[i] : 0) + (size_t) kvl * (HD / KV8_GROUP);
+    attn_vec_copy16(dst + i * (HD / KV8_GROUP), ok ? src : cache, ok);
+}
+}  // namespace
+
+__global__ void __launch_bounds__(HD) k_attn_part_vec(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                     AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
+                                                     const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
+    const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    g = row_pages(g, lr, t);
+    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
+    const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
+    const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
+    const int h0 = g0 - q0, nh = g1 - g0;
+    const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
+    const int p0 = s * len, p1 = min(ctx, p0 + len);
+    __shared__ __align__(16) float q[ATT_MAXH][HD];
+    __shared__ __align__(16) float kk[ATT_CH][HD + 1];
+    __shared__ float e[ATT_MAXH][ATT_CH];
+    __shared__ float scale[ATT_MAXH];
+    __shared__ __align__(16) __half ks[ATT_CH][HD / KV8_GROUP];
+    __shared__ __align__(16) __half vs[ATT_CH][HD / KV8_GROUP];
+    __shared__ int cpos[ATT_CH];
+    for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
+    constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);
+    float m[HPW], z[HPW];
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        m[k] = -INFINITY;
+        z[k] = 0.f;
+    }
+    float acc[ATT_MAXH] = {};
+    __syncthreads();
+#pragma unroll 1
+    for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
+        const int np = min(ATT_CH, p1 - c0);
+        float vr[ATT_CH];
+        if (i < ATT_CH) {
+            const int p = c0 + i;
+            cpos[i] = p < p1 ? (list ? list[p] : p) : 0;
+        }
+        __syncthreads();
+        // int8 K rows into the leading bytes of kk, then dequant into kk[pp][i] with the scalar kernel's product
+        int8_t* const k8 = reinterpret_cast<int8_t*>(kk);
+        attn_vec_issue_rows(k8, kc, g, kvl, cpos, np, i);
+        attn_vec_issue_scales(&ks[0][0], kc, g, kvl, cpos, np, i);
+        attn_vec_commit();
+        attn_vec_wait();
+        __syncthreads();
+        int8_t ktmp[ATT_CH];
+        float ksc[ATT_CH];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp) {
+            ktmp[pp] = pp < np ? k8[pp * HD + i] : (int8_t) 0;
+            ksc[pp] = pp < np ? __half2float(ks[pp][i / KV8_GROUP]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp) kk[pp][i] = pp < np ? (float) ktmp[pp] * ksc[pp] : 0.f;
+        __syncthreads();
+        // head warp + 8 k: lane = position; its score, then the head's online-softmax step
+#pragma unroll
+        for (int k = 0; k < HPW; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh >= nh) break;
+            float sacc = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
+            const float mn = fmaxf(m[k], wmax(sv));
+            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+            z[k] = z[k] * sc + wsum(w);
+            m[k] = mn;
+            e[hh][lane] = w;
+            if (lane == 0) scale[hh] = sc;
+        }
+        __syncthreads();
+        // V rows reuse kk's storage: the scores are done with K
+        int8_t* const v8 = reinterpret_cast<int8_t*>(kk);
+        attn_vec_issue_rows(v8, vc, g, kvl, cpos, np, i);
+        attn_vec_issue_scales(&vs[0][0], vc, g, kvl, cpos, np, i);
+        attn_vec_commit();
+        attn_vec_wait();
+        __syncthreads();
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp)
+            vr[pp] = pp < np ? (float) v8[pp * HD + i] * __half2float(vs[pp][i / KV8_GROUP]) : 0.f;
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < ATT_MAXH; ++hh)
+            if (hh < nh) acc[hh] *= scale[hh];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp)
+#pragma unroll
+            for (int hh = 0; hh < ATT_MAXH; ++hh)
+                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < ATT_MAXH; ++hh) {
+        if (hh >= nh) break;
+        const size_t slot = ((size_t) t * nq + h0 + hh) * ATT_SPLITS + s;
+        acc_out[slot * HD + i] = acc[hh];
+    }
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        const int hh = warp + k * (HD / 32);
+        if (hh < nh && lane == 0) mz_out[((size_t) t * nq + h0 + hh) * ATT_SPLITS + s] = AttPart{m[k], z[k]};
+    }
+}
+
 // this card's splits of head h, row t, as one partial: part[(t * NQH + h) * (HD + 2)] = acc (HD), m, z
 __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const AttPart* mz_in, float* part) {
     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
@@ -1309,6 +1467,11 @@ bool qsa_v1() {
     static const bool v = env_flag("FNX_QSA_V1");
     return v;
 }
+// FNX_ATTN_VEC=1: decode k_attn_part_vec (16-byte int8 K/V loads). Unset or 0: k_attn_part. Read once, before capture
+bool attn_vec() {
+    static const bool v = env_flag("FNX_ATTN_VEC");
+    return v;
+}
 #if !FNX_HIP
 void qsa_score_rows(const float* q, const __half* pl, const KvPages& g, float* scores, int max_pools, const int* pos0, const LaneRows& lr, int T,
                     cudaStream_t s) {
@@ -1430,7 +1593,11 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    if (attn_vec() && g.q8)
+        k_attn_part_vec<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card,
+                                                                LaneRows{});
+    else
+        k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1442,9 +1609,14 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                       reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+    if (attn_vec() && g.q8)
+        k_attn_part_vec<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                                                                               reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
+                                                                               NKVH, 0, nullptr, cells, n_cells, card, lr);
+    else
+        k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                                                                           reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
+                                                                           NKVH, 0, nullptr, cells, n_cells, card, lr);
     ck_launch("attn lanes");
 }
 

@@ -31,6 +31,7 @@ The recommended weights are Unsloth Dynamic v3.5 **UD-Q6_K**. The 1M / 8K / 512K
 | Also measured | Result |
 |---|---|
 | Dec 16 short prompt (35 tokens) decode, Q6_K_XL batch 1 | **~420–430 tok/s** (428.5 and 422.7 tok/s) |
+| Dec 31 short-prompt TTFT, Q6_K batch 2, back-to-back (GPUs at P0) | **45.2 ms** median (was 120.1 ms); engine prompt read 34–50 ms |
 | Return to a 449,846-token conversation after a different one (Dec 16) | **1.96 s** (449,824 tokens reused) instead of ~100 s |
 | Needle-in-a-haystack at 256K / 512K / 768K / 1.046M, depths 10/50/90% (Dec 15) | **12 of 12 found** |
 | Dec 16 output vs. the stock QSA kernels and vs. the earlier 1M build | **Identical** (greedy, short prompt and ~100K prompt) |
@@ -143,6 +144,12 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 - The chat template maps OpenAI-style `reasoning_effort` values onto the model's own levels: medium→high, minimal→low, none→off.
 - Qwen4 long-context thinking-block loop detection and `"wrap"` mode are included, ported from upstream PRs #8215, #9411, and #9103. The 1M config sets `"reasoning_loop_recovery": "wrap"` (the other dual Qwen4 templates in `contrib/reb-dual3090/` do too). A detected loop is closed with a short wrap-up on the same KV prefix, and the answer continues from there. Thinking that does not repeat is not cut.
 
+### 8. Short-prompt fast path
+- Prompt segments of at most `FNX_SHORT_PF_MAX` tokens (default **128**; `0` disables) go through the already CUDA-graph-captured `window()` + `draft()` path in 16-row chunks. The previous ungraphed prefill path dequantized dense weights and launched ~1,500+ kernels across both GPUs.
+- Graphs are captured at startup, so this uses no extra VRAM. It also speeds up short tails after checkpoints on long prompts.
+- `FNX_CKPT_MIN` (default **256**; `0` restores the old behaviour) skips the last-turn checkpoint on shorter prompts, avoiding an extra prefill split and a recurrent-state copy. Multi-turn caching for prompts of 256 tokens and longer is unchanged.
+- Dec 31, 2026, back-to-back short prompts with the GPUs at P0: time to first token **45.2 ms** (was 120.1 ms). Full table: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ---
 
 ## 🔧 Knobs (environment variables in the run config)
@@ -156,6 +163,9 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 | `FNX_KV8` | unset (1) | `0` = f16 K/V instead of int8 (the 1M context won't fit). |
 | `FNX_MTP_EXPERTS` | `q4_0` | Format of the draft layer's experts (`experts-q4_0.bin`). |
 | `FNX_ARENA` / `FNX_EXPERT_RAM_GIB` | `0` / `off` | Keeps every expert in VRAM with no expert RAM cache. |
+| `FNX_SHORT_PF_MAX` | unset (128) | Prompt segments of at most this many tokens use the graph-captured window path. `0` disables it. |
+| `FNX_CKPT_MIN` | unset (256) | Last-turn checkpoints are skipped when the boundary is below this token index. `0` restores the old behaviour. |
+| `FNX_PF_TIMING` | unset | `1` logs prefill and session-read timing to stderr. |
 
 ---
 

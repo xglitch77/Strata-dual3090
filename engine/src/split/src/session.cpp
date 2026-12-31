@@ -233,11 +233,13 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     st.reused = (int) at;
     // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
+    const double setup_ms = ms_since(t0);
+    static const size_t ckpt_min = (size_t) std::max<long long>(0, env_int("FNX_CKPT_MIN", 256));
     std::vector<size_t> cps;
     if (caching) {
         for (size_t i = body; i-- > at + 1;)
             if (prompt[i] == turn_) {
-                cps.push_back(i);
+                if (i >= ckpt_min) cps.push_back(i);
                 break;
             }
         if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
@@ -257,18 +259,21 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
     cps.push_back(body);
     size_t pos = at;
+    double pf_ms = 0.0, ckpt_ms = 0.0;
     for (size_t end : cps) {
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
             e_.on_prefill_chunk = [&, pos](int done) {
                 if (progress) progress((int) pos + done, n);
             };
+            const auto t_pf = std::chrono::steady_clock::now();
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
                 throw;
             }
+            pf_ms += ms_since(t_pf);
             e_.on_prefill_chunk = nullptr;
             pos = end;
         }
@@ -289,12 +294,18 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
+        const auto t_ck = std::chrono::steady_clock::now();
         checkpoint(live_);
+        ckpt_ms += ms_since(t_ck);
     }
     live_.len = body;
     evict(0);
     prompt_ = prompt;
     st.prompt_ms = ms_since(t0);
+    static const bool read_timing = env_flag("FNX_PF_TIMING");
+    if (read_timing)
+        std::fprintf(stderr, "session read: n=%d reused=%d setup=%.1fms prefill=%.1fms ckpt=%.1fms total=%.1fms\n",
+                     n, st.reused, setup_ms, pf_ms, ckpt_ms, st.prompt_ms);
 }
 
 void Session::checkpoint(Conv& c) {

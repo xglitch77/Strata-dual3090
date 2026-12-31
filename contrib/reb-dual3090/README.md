@@ -13,6 +13,7 @@ Engine: `strata-split-2` (the sFNX all-cards split engine) ported to Qwen4-35B-A
 Files: launch scripts (Start/Stop-StrataDual.ps1), run configs, bench/quality scripts, build scripts, `conv_emb.py`, the edit scripts (patch5-8.py; patch1-4 are folded into the commit),
 chat_template.jinja (maps reasoning_effort medium->high, minimal->low, none->off so OpenAI-style agent clients work).
 Env for the run: FNX_MTP_EXPERTS=q4_0 FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off (with the expert RAM cache off, FNX_EXPERT_PROFILE is not read).
+Short-prompt defaults (engine, not required in the JSON): `FNX_SHORT_PF_MAX=128` (prompt segments of at most 128 tokens use the graph-captured window path; `0` disables), `FNX_CKPT_MIN=256` (skip the last-turn checkpoint when that boundary is below token 256; `0` restores the old behaviour). `FNX_PF_TIMING=1` logs the read breakdown.
 
 ## Embedding conversion (`conv_emb.py`)
 - Reads Unsloth's UD-Q6_K shard 1, re-encodes only `token_embd.weight` from Q6_K to Q8_0, writes a compatibility copy, and hard-links shard 2 (copies it if the hard link fails).

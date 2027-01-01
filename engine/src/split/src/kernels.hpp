@@ -137,6 +137,9 @@ size_t attn_scratch_floats(int nq);
 // The K/V cache is split by position: blocks of 4 positions dealt in turn to the cards (block j on card j % NCARD), so
 // every card attends over 1 / NCARD of the positions. A card's local block of block j: its place among the card's
 // blocks (j / NCARD); a position's local row: its local block * 4 + its place in the block.
+// FNX_KV_HEADSPLIT=1 (opt-in, two cards, NKVH divisible by NCARD): each card holds NKVH / NCARD KV heads for every
+// position. A page then has KVP_POS local rows of those heads; the bytes match the position split. Unset or 0: the
+// position split above, unchanged.
 __host__ __device__ inline int kv_card(int j) { return j % NCARD; }
 __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // The paged K/V pool (per card): a page holds 192 positions (48 blocks, 48 / NCARD on each card: this card's kvp_rows local rows)
@@ -158,11 +161,15 @@ static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards")
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
 constexpr int KV8_GROUP = 32;
 bool kv_q8();
-__host__ __device__ inline int kvp_rows(int) { return KVP_BLOCKS / NCARD * 4; }
+bool kv_headsplit();
+inline int kv_nkv() { return kv_headsplit() ? NKVH / NCARD : NKVH; }
+__host__ __device__ inline int kvp_rows_pos() { return KVP_BLOCKS / NCARD * 4; }
+inline int kvp_rows(int) { return kv_headsplit() ? KVP_POS : kvp_rows_pos(); }
 // halves of one layer's K (or V) rows in a page, with their scales when int8
 inline size_t kvp_rows_halves(int card, bool q8) {
-    return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
-              : (size_t) kvp_rows(card) * NKVH * HD;
+    const int nkv = kv_nkv();
+    return q8 ? (size_t) kvp_rows(card) * nkv * HD / 2 + (size_t) kvp_rows(card) * nkv * HD / KV8_GROUP
+              : (size_t) kvp_rows(card) * nkv * HD;
 }
 inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
 inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
@@ -173,18 +180,21 @@ struct KvPages {
     size_t page = 0;           // halves per page (kvp_page of the card)
     int rows = 0;              // local rows per page (kvp_rows of the card)
     int q8 = 0;                // the rows are int8 (kv_q8)
+    int nkv = NKVH;            // KV heads in a local row (NKVH, or NKVH / NCARD with the head split)
+    int kv0 = 0;               // this card's first KV head (head split); 0 with the position split
+    int hs = 0;                // 1: K/V split by head (FNX_KV_HEADSPLIT)
 };
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ size_t kvp_row(const KvPages& g, int r) {
-    return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * NKVH * HD;
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) (r % g.rows) * g.nkv * HD;
 }
 // int8 rows: local row r's first byte from the layer's K (or V) pointer, and its first scale (halves from the
 // pointer); a row's scales follow the layer's rows in the page
 __device__ __forceinline__ size_t kvq_row(const KvPages& g, int r) {
-    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * NKVH * HD;
+    return (size_t) g.pt[r / g.rows] * g.page * 2 + (size_t) (r % g.rows) * g.nkv * HD;
 }
 __device__ __forceinline__ size_t kvq_scale(const KvPages& g, int r) {
-    return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * NKVH * HD / 2 + (size_t) (r % g.rows) * NKVH * HD / KV8_GROUP;
+    return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * g.nkv * HD / 2 + (size_t) (r % g.rows) * g.nkv * HD / KV8_GROUP;
 }
 __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
     return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;
@@ -239,7 +249,9 @@ int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
 // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
 // indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
-// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
+// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated.
+// Head split (g.hs): this card holds its KV heads for every position; cells are global positions, the same on every
+// card; attention finishes locally (no merge) and still writes this card's NQH / NCARD gated heads.
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
           const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
@@ -257,6 +269,8 @@ size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
                  int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
+// head split: this card's prompt partials are already complete; apply the gate into out ([C][ATT_OWN][HD])
+void attn_prompt_local(const float* own, const float* qg, float* out, int C, int card, void* st);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st);

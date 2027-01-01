@@ -22,7 +22,8 @@
                 "FNX_ARENA":  "0",
                 "FNX_EXPERT_RAM_GIB":  "off",
                 "FNX_PF_ROWS":  "2048",
-                "FNX_ATTN_VEC":  "1"
+                "FNX_ATTN_VEC":  "1",
+                "FNX_KV_HEADSPLIT":  "1"
             },
     "cwd":  "C:/strata/runs",
     "model_name":  "qwen4-35b-a3b-q6kxl-dual3090-1m",

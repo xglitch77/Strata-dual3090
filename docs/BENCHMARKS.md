@@ -45,6 +45,23 @@ The 1M configs now set `FNX_ATTN_VEC=1`. The engine default stays off. Method an
 
 `STRATA_ADMIT_SHORT_FIRST=256` is set by `Start-StrataDual-1M.ps1`. With two 20K-token prefills queued, a short request's TTFT went from **6174 ms** to **704 ms**. A single long prefill was unchanged. No VRAM cost, identical output.
 
+## 0c. Dual 3090 A/B: FNX_KV_HEADSPLIT
+
+Windows 11, CUDA 13.3, sm_86, Qwen4-35B-A3B UD-Q6_K, 1M context, int8 K/V, MTP `--spec 4`, `--batch 2`, `FNX_ATTN_VEC=1`, `STRATA_ADMIT_SHORT_FIRST=256`. Run back to back: flag off, then on, then off again. Decode values are the median of 3. No crashes.
+
+| Case | Flag off (two runs) | `FNX_KV_HEADSPLIT=1` |
+|---|---:|---:|
+| Short decode | 292.8 / 308.7 tok/s | **314.5 tok/s** |
+| Decode at ~10.7K | 279.1 / 291.5 tok/s | **313.4 tok/s** |
+| Decode at ~63K | 204.5 / 219.5 tok/s | **235.3 tok/s** |
+| ~10.7K prefill | 2084 / 2000 ms | **1887 ms** |
+| ~63K prefill | 11803 / 11383 ms | **10822 ms** |
+| GPU0 VRAM | | about 2 MiB change |
+
+That is about **+5% / +10% / +11%** decode and **7–8%** faster prefill. Greedy text is not bit-exact: it diverges within the first 12–150 characters because of the softmax reduction order. Answers stayed coherent on a coding prompt, a ~10.7K completion, ~63K long-context answers, and a vision description. Flag-off output stayed byte-identical to the previous build.
+
+The 1M configs now set `FNX_KV_HEADSPLIT=1`. The engine default stays off. Method: [experiments/FNX_KV_HEADSPLIT.md](experiments/FNX_KV_HEADSPLIT.md).
+
 ## 0. Dec 29, 2026: UD-Q6_K vs UD-Q6_K_XL, batch 2, GPU vision
 
 2 × RTX 3090, +250 MHz memory, 1M context, int8 K/V, MTP K=4, greedy, thinking off, 256 output tokens.

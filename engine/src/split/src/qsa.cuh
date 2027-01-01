@@ -210,13 +210,21 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
     }
 }
 
+// hs = 0: this card owns block j when kv_card(j) == card, and cells are local indices.
+// hs = 1 (FNX_KV_HEADSPLIT): every card keeps every selected block, and cells are global positions j * 4 + m, so both
+// cards attend the same list. The radix select and the tie rule are the same either way.
+__device__ __forceinline__ bool qsa_owns(int j, int card, int hs) { return hs || kv_card(j) == card; }
+__device__ __forceinline__ int qsa_cell(int j, int m, int hs) {
+    return hs ? j * QSA_POOL + m : kv_local_block(j) * QSA_POOL + m;
+}
+
 // row t's attended positions on this card (block j owned by card kv_card(j)), as local indices kv_local_block(j) * 4 + p % 4, ascending,
 // into cells[t] (n_cells[t] of them), or n_cells[t] = -1 when every visible block is kept (dense). A block per row: a radix select of the QSA_TOP-th highest score (scores >= 0: their bits
 // order as unsigned), then the blocks above it and the first ties by index, in index order, then the tail.
 constexpr int QSA_SEL_THREADS = 1024;
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __restrict__ scores, int* __restrict__ cells,
                                                                 int* __restrict__ n_cells, int max_pools, const int* pos0p,
-                                                                int card, LaneRows lr) {
+                                                                int card, LaneRows lr, int hs = 0) {
     const int t = blockIdx.x, tid = threadIdx.x, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
     if (nv <= QSA_TOP) {
         if (tid == 0) n_cells[t] = -1;
@@ -309,7 +317,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned k = key[j];
             bool take = k > thr;
             if (k == thr) take = eq_before++ < (int) want;
-            own += take && kv_card(j) == card;
+            own += take && qsa_owns(j, card, hs);
         }
     }
     __syncthreads();
@@ -329,9 +337,9 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
             const unsigned k = key[j];
             bool take = k > thr;
             if (k == thr) take = eq_before++ < (int) want;
-            if (take && kv_card(j) == card) {
+            if (take && qsa_owns(j, card, hs)) {
 #pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = qsa_cell(j, m, hs);
                 ++out;
             }
         }
@@ -339,8 +347,8 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     if (tid == QSA_SEL_THREADS - 1) {   // the last chunk's thread: `out` is the card's selected-block count
         int n = out * QSA_POOL;
         const int jt = p / QSA_POOL;   // the tail's block (incomplete)
-        if (kv_card(jt) == card)
-            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        if (qsa_owns(jt, card, hs))
+            for (int m = 0; m < n_tail; ++m) row[n++] = qsa_cell(jt, (p - n_tail + 1 + m) % QSA_POOL, hs);
         n_cells[t] = n;
     }
 }
@@ -447,7 +455,7 @@ __device__ __forceinline__ unsigned qsel_at(const uint4& v, int m) { return m ==
 constexpr int QSEL_U = 4;   // 16-byte loads in flight a thread
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* __restrict__ scores, int* __restrict__ cells,
                                                                    int* __restrict__ n_cells, int max_pools, const int* pos0p,
-                                                                   int card, LaneRows lr) {
+                                                                   int card, LaneRows lr, int hs = 0) {
     constexpr int NW = QSA_SEL_THREADS / 32;
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
@@ -537,7 +545,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* 
                 const unsigned k = qsel_at(v[u], m);
                 const int j = b0 + u * 128 + lane * 4 + m;
                 n_eq += k == thr;
-                n_own_ge += k >= thr && kv_card(j) == card;
+                n_own_ge += k >= thr && qsa_owns(j, card, hs);
             }
     }
     n_eq = qsel_wsum(n_eq);
@@ -576,7 +584,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* 
                     const int j = b0 + u * 128 + lane * 4 + m;
                     bool take = k > thr;
                     if (k == thr) take = eb++ < (int) want;
-                    own += take && kv_card(j) == card;
+                    own += take && qsa_owns(j, card, hs);
                 }
                 eq_run += qsel_wsum(le);
             }
@@ -615,7 +623,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* 
                 const int j = b0 + u * 128 + lane * 4 + m;
                 bool take = all_ties ? k >= thr : k > thr;
                 if (!all_ties && k == thr) take = eb++ < (int) want;
-                if (take && kv_card(j) == card) takem |= 1u << m;
+                if (take && qsa_owns(j, card, hs)) takem |= 1u << m;
             }
             const int c = __popc(takem);
             int at = out + qsel_wscan_ex(c, lane);
@@ -624,7 +632,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* 
                 if ((takem >> m) & 1u) {
                     const int j = b0 + u * 128 + lane * 4 + m;
 #pragma unroll
-                    for (int r = 0; r < QSA_POOL; ++r) row[at * QSA_POOL + r] = kv_local_block(j) * QSA_POOL + r;
+                    for (int r = 0; r < QSA_POOL; ++r) row[at * QSA_POOL + r] = qsa_cell(j, r, hs);
                     ++at;
                 }
             out += qsel_wsum(c);
@@ -636,8 +644,8 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_v2(const float* 
     if (tid == 0) {
         int n = s_own[NW - 1] * QSA_POOL;
         const int jt = p / QSA_POOL;   // the tail's block (incomplete)
-        if (kv_card(jt) == card)
-            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        if (qsa_owns(jt, card, hs))
+            for (int m = 0; m < n_tail; ++m) row[n++] = qsa_cell(jt, (p - n_tail + 1 + m) % QSA_POOL, hs);
         n_cells[t] = n;
     }
 }

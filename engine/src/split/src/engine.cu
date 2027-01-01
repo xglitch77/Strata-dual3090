@@ -65,6 +65,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     attn_i8_set_default(m_.g.iq_experts());   // the int8 prompt attention: on for the IQ3_S-type files, off for the others
     gdn_tc_set_default(!m_.g.iq_experts());   // the tensor-core GDN scan: off for the IQ3_S-type files (NVIDIA builds only compile it in)
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
+    kv_q8();
+    if (kv_headsplit()) {
+        const size_t page_hs = kvp_page(0);
+        const size_t halves_pos = (size_t) kvp_rows_pos() * NKVH * HD;
+        const size_t halves_hs = (size_t) KVP_POS * (NKVH / NCARD) * HD;
+        if (halves_pos != halves_hs)
+            throw std::runtime_error("FNX_KV_HEADSPLIT: the head-split K/V rows would change the page size");
+        std::fprintf(stderr,
+                     "fnx: FNX_KV_HEADSPLIT=1: K/V by head, %d KV head(s) a card, %d rows a page, page %zu halves; "
+                     "QSA selection is the same global position list on every card; attention merge skipped\n",
+                     kv_nkv(), KVP_POS, page_hs);
+    }
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
@@ -412,6 +424,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->pg.page = kvp_page(c);
         b->pg.rows = kvp_rows(c);
         b->pg.q8 = kv_q8();
+        b->pg.nkv = kv_nkv();
+        b->pg.kv0 = kv_headsplit() ? c * b->pg.nkv : 0;
+        b->pg.hs = kv_headsplit() ? 1 : 0;
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
         for (int l = 0, slot = 0; l < NL; ++l)
             if (is_attn(l)) {

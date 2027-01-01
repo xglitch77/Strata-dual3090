@@ -12,7 +12,7 @@ Engine: `strata-split-2` (the sFNX all-cards split engine) ported to Qwen4-35B-A
 
 Files: launch scripts (Start/Stop-StrataDual.ps1), run configs, bench/quality scripts, build scripts, `conv_emb.py`, the edit scripts (patch5-8.py; patch1-4 are folded into the commit),
 chat_template.jinja (maps reasoning_effort medium->high, minimal->low, none->off so OpenAI-style agent clients work).
-Env for the run: FNX_MTP_EXPERTS=q4_0 FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off FNX_PF_ROWS=2048 FNX_ATTN_VEC=1 (with the expert RAM cache off, FNX_EXPERT_PROFILE is not read). The engine default for `FNX_ATTN_VEC` stays off; the 1M JSON configs turn it on. `Start-StrataDual-1M.ps1` sets `STRATA_ADMIT_SHORT_FIRST=256` for the server.
+Env for the run: FNX_MTP_EXPERTS=q4_0 FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off FNX_PF_ROWS=2048 FNX_ATTN_VEC=1 FNX_KV_HEADSPLIT=1 (with the expert RAM cache off, FNX_EXPERT_PROFILE is not read). The engine defaults for `FNX_ATTN_VEC` and `FNX_KV_HEADSPLIT` stay off; the 1M JSON configs turn them on. `Start-StrataDual-1M.ps1` sets `STRATA_ADMIT_SHORT_FIRST=256` for the server.
 Short-prompt defaults (engine, not required in the JSON): `FNX_SHORT_PF_MAX=128` (prompt segments of at most 128 tokens use the graph-captured window path; `0` disables), `FNX_CKPT_MIN=256` (skip the last-turn checkpoint when that boundary is below token 256; `0` restores the old behaviour). `FNX_PF_TIMING=1` logs the read breakdown.
 
 ## Embedding conversion (`conv_emb.py`)
@@ -31,7 +31,7 @@ Short-prompt defaults (engine, not required in the JSON): `FNX_SHORT_PF_MAX=128`
 - The split engine's GENI/M-RoPE path needed no Qwen4 port (embedding width 2048 = N, interleaved M-RoPE 11/11/10 matches, ple.image_token_id read from the GGUF).
 
 ## 1M context (exact int8 K/V pool) and data
-- `dual-q6-1m-vision.json` + `Start-StrataDual-1M.ps1`: 1,048,576 context, `--batch 2`, `--conversation-cache-mib 16384`, `FNX_PF_ROWS=2048`, `FNX_ATTN_VEC=1`, `STRATA_ADMIT_SHORT_FIRST=256`, GPU vision.
+- `dual-q6-1m-vision.json` + `Start-StrataDual-1M.ps1`: 1,048,576 context, `--batch 2`, `--conversation-cache-mib 16384`, `FNX_PF_ROWS=2048`, `FNX_ATTN_VEC=1`, `FNX_KV_HEADSPLIT=1`, `STRATA_ADMIT_SHORT_FIRST=256`, GPU vision.
 - `--batch 2` keeps two slots (~64 MiB/card) so a second request can run without evicting the first conversation's cache. `--batch 1` is fine if you need that VRAM back.
 - After the engine and vision process are both up, each card must show at least **200 MB free** in `nvidia-smi --query-gpu=index,memory.used,memory.total,memory.free --format=csv`. The engine's own `VRAM free` line can read 0 on the vision card; that is expected. nvidia-smi is the check.
 - `data/draft_vocab.bin`: the 40,525-id MTP draft vocabulary the benchmarks used (copy it into the folder `mtp_rt_sfnx.py` writes).

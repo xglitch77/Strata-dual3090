@@ -146,6 +146,7 @@
     "conversation_cache_mib": 16384,
     "FNX_PF_ROWS": 2048,
     "FNX_ATTN_VEC": 1,
+    "FNX_KV_HEADSPLIT": 1,
     "STRATA_ADMIT_SHORT_FIRST": 256,
     "FNX_SHORT_PF_MAX": 128,
     "FNX_CKPT_MIN": 256,

@@ -500,6 +500,18 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
     const float one = 1.0f, zero = 0.0f;
     ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, cols, x, cols, &zero, out, ldo), "sgemm");
 }
+// QSA indexer projections: bf16 [512+128][N] -> p.widx as f32. Same kernel and layout as the per-chunk path.
+void pf_idx_f32(Engine::Pf& p, const uint16_t* wq, const uint16_t* wk, cudaStream_t s) {
+    k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(wq, (size_t) 512 * N, p.widx);
+    k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+}
+// FNX_IDX_ONCE=1: convert those weights on the first chunk of a layer (or of the draft loop) and reuse p.widx for the
+// later chunks of the same pass. Off: every chunk converts, as before. p.widx is the existing scratch; nothing else
+// writes it, and a later layer / pass / request converts again on its own first chunk.
+bool pf_idx_once() {
+    static const bool on = env_flag("FNX_IDX_ONCE");
+    return on;
+}
 #if !FNX_HIP
 // the Lt problem for n rows of the down GEMM (cached): out[t][r] = W[r] . X[t], W f16 [LR][D], X f16 [n][D], out f32 [n][LR]
 Engine::Pf::LtShape& pf_lt_shape(Engine::Pf& p, int n) {
@@ -1268,7 +1280,7 @@ void Engine::prefill_stages() {
 // the draft layer over a chunk's rows, for its state only (its K/V and QSA keys; its outputs over a prompt are never
 // read): row t's source is the chunk's final residual (p.R, as the last layer's FFN-half read leaves it), paired with
 // the token after the row. As mtp_enqueue up to its attention, every card computing every row (no sums across them)
-void Engine::prefill_draft(int C, int set) {
+void Engine::prefill_draft(int C, int set, bool idx_convert) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1288,8 +1300,7 @@ void Engine::prefill_draft(int C, int set) {
         add_streams(p.up32, p.bo_f, p.R, C, s);
         pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, eps, p.mixed, nullptr, C, s);
         if (L.idx_wq) {
-            k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-            k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+            if (idx_convert) pf_idx_f32(p, L.idx_wq, L.idx_wk, s);
             pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
         } else {
             pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
@@ -1693,9 +1704,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
-                    // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
-                    k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
-                    k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
+                    // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100).
+                    // FNX_IDX_ONCE: the first chunk of this layer fills p.widx; later chunks of the pass reuse it
+                    if (!pf_idx_once() || j == 0) pf_idx_f32(p, L.idx_wq, L.idx_wk, s);
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
@@ -1807,7 +1818,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
             if (hs)
                 each([&](int, CardBuf& b, const CardW&, Pf& p) { ckc(cudaStreamWaitEvent(b.st, p.ev_rg[j], 0), "R swap"); });
-            prefill_draft(C, set);
+            prefill_draft(C, set, !pf_idx_once() || j == 0);
         }
     if (hs && mtp_ && draft8)
         for (int j = 0; j < nk; ++j)

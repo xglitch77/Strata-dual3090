@@ -406,7 +406,7 @@ private:
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};
     float* pf_after_[PF_SETS] = {};   // pinned: the embedding of the token after a chunk's last row (the draft layer's)
-    void prefill_draft(int C, int set);
+    void prefill_draft(int C, int set, bool idx_convert = true);
     // draft(), from per-card source rows (T rows of D on each card)
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);

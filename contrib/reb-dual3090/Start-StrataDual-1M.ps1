@@ -29,6 +29,8 @@ Write-Host "GPU memory in use (MiB):`n$free"
 foreach ($line in $free) { $i, $u = $line -split ',\s*'; if (($i -eq '1' -and [int]$u -gt 1000) -or ($i -eq '0' -and [int]$u -gt 2500)) {
     Write-Host "GPU $i already has $u MiB in use (LM Studio model loaded?). Unload it first, then run this again." -ForegroundColor Yellow; Read-Host 'Press Enter to close'; exit 1 } }
 $env:CUDA_VISIBLE_DEVICES = '0,1'
+# Server reads this at import: a new prompt of at most 256 tokens goes before longer queued prefills.
+$env:STRATA_ADMIT_SHORT_FIRST = '256'
 $p = Start-Process -FilePath "$root\venv\Scripts\python.exe" -WorkingDirectory $root -WindowStyle Hidden -PassThru `
      -ArgumentList 'src\terminal\serve\server.py','--engine','strata','--config','runs\dual-q6-1m-vision.json','--host','127.0.0.1','--port',"$port",'--no-api-key' `
      -RedirectStandardOutput "$root\runs\dual-1m-server.out" -RedirectStandardError "$root\runs\dual-1m-server.err"

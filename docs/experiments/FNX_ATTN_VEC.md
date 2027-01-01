@@ -1,8 +1,23 @@
 # FNX_ATTN_VEC: 16-byte int8 K/V loads in decode attention
 
-Opt-in: `FNX_ATTN_VEC=1`. Unset or `0`, decode still runs `k_attn_part`. The flag is read once at engine start (`env_flag`, same as the other `FNX_*` switches). Restart the server after changing it. CUDA graphs capture whichever kernel was selected at warmup.
+Engine default: off. Unset or `0`, decode still runs `k_attn_part`. The flag is read once at engine start (`env_flag`, same as the other `FNX_*` switches). Restart the server after changing it. CUDA graphs capture whichever kernel was selected at warmup.
 
-This is an experiment for the dual RTX 3090 (GA102, sm_86) split engine serving Qwen4-35B-A3B with int8 K/V. Default remains the scalar kernel. No speed numbers are claimed here: the change has not been run on those cards.
+The dual RTX 3090 1M configs (`contrib/reb-dual3090/dual-q6-1m-vision.json` and the CPU / XL fallbacks) set `FNX_ATTN_VEC=1`. Other setups stay on the scalar kernel unless they set the flag.
+
+## Measured A/B (dual RTX 3090)
+
+Windows 11, CUDA 13.3, sm_86, Qwen4-35B-A3B UD-Q6_K, 1M context, int8 K/V, MTP `--spec 4`.
+
+Greedy output with the flag on was byte-identical to flag-off on the 128-token fingerprint, the ~10.7K reply and decode, and the ~63K decode. No crashes.
+
+| Case | Flag off | `FNX_ATTN_VEC=1` |
+|---|---:|---:|
+| Decode at ~10.7K context | ~308 tok/s | **~315 tok/s** (+2–3%) |
+| Decode at ~63K context | ~231 tok/s | **~239 tok/s** (+3–4%) |
+| Short-prompt decode | ~332 tok/s | ~332 tok/s (unchanged) |
+| Short TTFT | ~51 ms | ~51 ms (unchanged) |
+| ~10.7K prefill | ~1.86 s | ~1.86 s (unchanged) |
+| Free VRAM after load | ~282 / 915 MiB per card | ~282 / 915 MiB per card (unchanged) |
 
 ## What it changes
 
@@ -24,9 +39,7 @@ Host launch sites: `attn()` and `attn_part_lanes()`.
 
 ## Expected effect
 
-Long-context decode is the case that hits this kernel every token: after QSA is active (more than 512 blocks, about 2K tokens), each decode step gathers up to 2048 selected positions, split across the two cards. The scalar path issues a 1-byte K load, a 1-byte V load, and repeated scale loads per thread per position. The vector path issues 16-byte copies of each gathered row. The expected gain is higher decode tok/s at long context. Short prompts that never enter QSA still run the kernel, but attention is a smaller share of the step. Prefill attention is a different kernel and is unchanged.
-
-Measure on the dual 3090 box. Do not treat a compile on another machine as a speed result.
+Long-context decode is the case that hits this kernel every token: after QSA is active (more than 512 blocks, about 2K tokens), each decode step gathers up to 2048 selected positions, split across the two cards. The scalar path issues a 1-byte K load, a 1-byte V load, and repeated scale loads per thread per position. The vector path issues 16-byte copies of each gathered row. The measured gain is the table above. Short-prompt decode, short TTFT, prefill and free VRAM did not move. Prefill attention is a different kernel and is unchanged.
 
 ## Bit-exact argument
 
@@ -47,7 +60,7 @@ A/B on the cards: greedy decode, byte-equal `content` and `reasoning_content`. A
 
 Rebuild `strata-split-2.exe` after pulling this change (`contrib\reb-dual3090\build_split.bat`). Stop any server on port 8090 first. Keep the rest of the 1M config as it is (`FNX_PF_ROWS=2048`, int8 K/V, GPU vision). Do not set `FNX_KV8=0`.
 
-Run A with the flag unset, then run B with `FNX_ATTN_VEC=1`. Compare the two JSON replies and the engine-log decode tok/s lines.
+The shipped 1M JSON sets `FNX_ATTN_VEC=1`, and the server copies config `env` over the process environment. For run A, set `"FNX_ATTN_VEC": "0"` in `runs\dual-q6-1m-vision.json`. For run B, set it back to `"1"`. Compare the two JSON replies and the engine-log decode tok/s lines.
 
 ```powershell
 $root = if ($env:STRATA_ROOT) { $env:STRATA_ROOT } else { 'C:\strata' }
@@ -61,7 +74,10 @@ function Stop-IfUp {
     powershell -NoProfile -ExecutionPolicy Bypass -File "$root\launch\Stop-StrataDual.ps1"
 }
 function Start-Run([bool]$vec) {
-    if ($vec) { $env:FNX_ATTN_VEC = '1' } else { Remove-Item Env:FNX_ATTN_VEC -ErrorAction SilentlyContinue }
+    $cfgPath = "$root\runs\dual-q6-1m-vision.json"
+    $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+    $cfg.env.FNX_ATTN_VEC = $(if ($vec) { '1' } else { '0' })
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content -Path $cfgPath -Encoding UTF8
     powershell -NoProfile -ExecutionPolicy Bypass -File "$root\launch\Start-StrataDual-1M.ps1"
 }
 function Invoke-Greedy([string]$prompt, [int]$maxTokens) {
@@ -78,7 +94,7 @@ function Get-DecodeTokS {
 }
 function Field($resp, [string]$name) { [string]$resp.choices[0].message.$name }
 
-# ----- A: FNX_ATTN_VEC unset (scalar k_attn_part) -----
+# ----- A: FNX_ATTN_VEC=0 (scalar k_attn_part) -----
 Stop-IfUp
 Start-Run $false
 $aShort = Invoke-Greedy $shortPrompt 100
@@ -100,9 +116,9 @@ $bTok = Get-DecodeTokS
 'B long decode log: {0}' -f $bTok
 ```
 
-Record the long-prompt `tok/s` from the log for A and for B. The short Fibonacci prompt is the existing smoke check (`0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89`); it is not the long-context measurement.
+Record the long-prompt `tok/s` from the log for A and for B. The short Fibonacci prompt is the existing smoke check (`0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89`); it is not the long-context measurement. After the A/B, copy `contrib\reb-dual3090\dual-q6-1m-vision.json` back over `runs\dual-q6-1m-vision.json` so the shipped default (`FNX_ATTN_VEC=1`) is restored.
 
-You can also put `"FNX_ATTN_VEC": "1"` in the run config `"env"` object; the server copies that into the engine environment. Leave it out of the default JSON so the scalar kernel stays the default.
+The 1M configs ship with `"FNX_ATTN_VEC": "1"`. The engine default stays off when the variable is unset.
 
 ## Risks
 

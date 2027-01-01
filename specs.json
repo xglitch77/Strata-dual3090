@@ -145,6 +145,8 @@
     "spec": "MTP K=4 + lookup 15",
     "conversation_cache_mib": 16384,
     "FNX_PF_ROWS": 2048,
+    "FNX_ATTN_VEC": 1,
+    "STRATA_ADMIT_SHORT_FIRST": 256,
     "FNX_SHORT_PF_MAX": 128,
     "FNX_CKPT_MIN": 256,
     "short_prompt_note": "Engine defaults. FNX_SHORT_PF_MAX=0 disables the graph-captured short-prompt path. FNX_CKPT_MIN=0 restores last-turn checkpoints on every prompt.",

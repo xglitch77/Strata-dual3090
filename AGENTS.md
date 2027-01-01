@@ -179,6 +179,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-Strata
 | `FNX_QSA_DENSE` | not set | `1` | Skips the QSA selection (every position kept). Not tested in this build; leave it unset. |
 | `FNX_RING_F32` | not set | `0`, `1` | fp32 sums between the cards (~30% slower decode). |
 | `FNX_KV8` | not set (=1) | `0`, `1` | `0` = f16 K/V; 1M won't fit. |
+| `FNX_KV_HEADSPLIT` | not set (=0) | `0`, `1` | `1` = K/V cache split by KV head instead of by position. Default off. See `docs/experiments/FNX_KV_HEADSPLIT.md`. |
 | `FNX_SHORT_PF_MAX` | not set (=128) | `0` or a positive token count | Prompt segments of at most this many tokens use the graph-captured `window()` + `draft()` path. `0` disables it. |
 | `FNX_CKPT_MIN` | not set (=256) | `0` or a token index | Last-turn checkpoints below this index are skipped. `0` restores the old behaviour. |
 | `FNX_PF_TIMING` | not set | `1` | Logs short-window prefill time and a session-read breakdown. |

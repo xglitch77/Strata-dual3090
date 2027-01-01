@@ -81,11 +81,12 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
     AiSmem& S = *reinterpret_cast<AiSmem*>(ai_raw);
     const int tq = r0 + blockIdx.x, kvh = blockIdx.y;
     const int* list = cells && n_cells[tq] >= 0 ? cells + (size_t) tq * QSA_MAXSEL : nullptr;
-    const int n = list ? n_cells[tq] : kv_owned(*pos0p + tq, card);
+    const int n = list ? n_cells[tq] : (g.hs ? *pos0p + tq + 1 : kv_owned(*pos0p + tq, card));
+    const int kvg = g.kv0 + kvh;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
     const int dim0 = warp * 64;
-    const float* q = qg + ((size_t) tq * NQH + (size_t) kvh * AI_G) * 2 * HD;
+    const float* q = qg + ((size_t) tq * NQH + (size_t) kvg * AI_G) * 2 * HD;
     if (t < 16) {
         S.mrow[t] = -INFINITY;
         S.lsum[t] = 0.0f;
@@ -336,13 +337,13 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
     for (int j = 0; j < 8; ++j) {   // column 2 * tig is dimension 16 * tig + j, column 2 * tig + 1 dimension 16 * tig + 8 + j
         const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
         {
-            const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
+            const int h = kvg * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
             float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
             dst[d0] = acc[j][0];
             dst[d1] = acc[j][1];
         }
         if (gid + 8 < AI_G) {
-            const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
+            const int h = kvg * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
             float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
             dst[d0] = acc[j][2];
             dst[d1] = acc[j][3];
@@ -350,13 +351,13 @@ __global__ void __launch_bounds__(AI_THREADS, 3) k_pf_attn_i8(const float* __res
     }
     if (warp == 0 && tig == 0) {
         {
-            const int h = kvh * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
+            const int h = kvg * AI_G + gid, k = h / ATT_OWN, hl = h % ATT_OWN;
             float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
             dst[HD] = S.mrow[gid] * 0.6931471805599453f;   // the running max is in log2 units; the merge takes natural logs
             dst[HD + 1] = S.lsum[gid];
         }
         if (gid + 8 < AI_G) {
-            const int h = kvh * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
+            const int h = kvg * AI_G + gid + 8, k = h / ATT_OWN, hl = h % ATT_OWN;
             float* dst = part + (((size_t) k * C + tq) * ATT_OWN + hl) * AP_W;
             dst[HD] = S.mrow[gid + 8] * 0.6931471805599453f;
             dst[HD + 1] = S.lsum[gid + 8];

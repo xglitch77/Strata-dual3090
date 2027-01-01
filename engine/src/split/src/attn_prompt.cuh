@@ -33,11 +33,12 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     float* ssc = sz + 16;                                       // [16]: this tile's rescale
     const int t = r0 + blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5;
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
-    const int ctx = list ? n_cells[t] : kv_owned(*pos0p + t, card);
-    // q rows (heads kvh * QPK + j) as f16; rows past QPK are zero
+    const int ctx = list ? n_cells[t] : (g.hs ? *pos0p + t + 1 : kv_owned(*pos0p + t, card));
+    const int kvg = g.kv0 + kvh;   // global KV head (kv0 is 0 and kvh is global with the position split)
+    // q rows (heads kvg * QPK + j) as f16; rows past QPK are zero
     for (int e = tid; e < 16 * HD; e += AP_THREADS) {
         const int r = e / HD, d = e % HD;
-        const float x = r < ATT_QPK ? qg[((size_t) t * NQH + kvh * ATT_QPK + r) * 2 * HD + d] : 0.f;
+        const float x = r < ATT_QPK ? qg[((size_t) t * NQH + kvg * ATT_QPK + r) * 2 * HD + d] : 0.f;
         qh[r * AP_LD + d] = __float2half_rn(x);
     }
     if (tid < 16) {
@@ -175,7 +176,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     }
     __syncthreads();
     if (orow < ATT_QPK) {
-        const int h = kvh * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
+        const int h = kvg * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
         float* dst = part + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[ocol + 16 * j] = o[j];
@@ -197,6 +198,17 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
         const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
         att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
     }
+    const int hg = card * ATT_OWN + hl;
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+}
+
+// head split: `own` is this card's complete partial of its heads (acc already the softmax-weighted sum over every
+// attended position). Divide and apply the gate; no cross-card merge.
+__global__ void __launch_bounds__(HD) k_pf_attn_local(const float* __restrict__ own, const float* __restrict__ qg,
+                                                      float* __restrict__ out, int C, int card) {
+    const int t = blockIdx.x, hl = blockIdx.y, i = threadIdx.x;
+    const size_t at = ((size_t) t * ATT_OWN + hl) * AP_W;
+    const float z = own[at + HD + 1], a = own[at + i];
     const int hg = card * ATT_OWN + hl;
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }

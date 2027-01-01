@@ -524,7 +524,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     g = row_pages(g, lr, t);
     // the attended positions (local indices on this card): the selection's list, or every owned one up to the row's
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
-    const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
+    const int ctx = list ? n_cells[t] : (g.hs ? row_pos(lr, pos0p, t) + 1 : kv_owned(row_pos(lr, pos0p, t), card));
     // the local q heads of KV head kv0 + kvl: global heads [(kv0 + kvl) * QPK, + QPK) within [q0, q0 + nq)
     const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
     const int h0 = g0 - q0, nh = g1 - g0;
@@ -558,7 +558,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
                 vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
                 continue;
             }
-            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
+            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // a row holds g.nkv heads (NKVH, or this card's with the head split)
             kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
             vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
         }
@@ -661,7 +661,7 @@ __global__ void __launch_bounds__(HD) k_attn_part_vec(const float* qg, const __h
     const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
     g = row_pages(g, lr, t);
     const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
-    const int ctx = list ? n_cells[t] : kv_owned(row_pos(lr, pos0p, t), card);
+    const int ctx = list ? n_cells[t] : (g.hs ? row_pos(lr, pos0p, t) + 1 : kv_owned(row_pos(lr, pos0p, t), card));
     const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
     const int h0 = g0 - q0, nh = g1 - g0;
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
@@ -919,6 +919,27 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
         acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
     }
     out[((size_t) t * nq + h) * HD + i] = acc / z * sigm(qg[((size_t) t * nq + h) * 2 * HD + HD + i]);
+}
+
+// head split: this card already holds every position of its KV heads, so the 16 splits of each owned head combine
+// here and the gate is applied; out is [T][ATT_OWN][HD], the same slice the merge would have written
+__global__ void __launch_bounds__(HD) k_attn_own(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
+                                                 int card) {
+    const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x, h = card * ATT_OWN + hl;
+    const size_t base = ((size_t) t * NQH + h) * ATT_SPLITS;
+    float mx = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mz_in[base + s].m);
+    float z = 0.f, acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < ATT_SPLITS; ++s) {
+        const AttPart p = mz_in[base + s];
+        if (p.m == -INFINITY) continue;
+        const float w = __expf(p.m - mx);
+        z = fmaf(w, p.z, z);
+        acc = fmaf(w, acc_in[(base + s) * HD + i], acc);
+    }
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = acc / z * sigm(qg[((size_t) t * NQH + h) * 2 * HD + HD + i]);
 }
 
 #include "attn_prompt.cuh"
@@ -1490,10 +1511,10 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
 #if !FNX_HIP
-    if (!qsa_v1()) k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    if (!qsa_v1()) k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, kv_headsplit() ? 1 : 0);
     else
 #endif
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, kv_headsplit() ? 1 : 0);
     ck_launch("qsa_select");
 }
 
@@ -1511,13 +1532,13 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
 #if !FNX_HIP
     if (!qsa_v1()) {
         qsa_score_rows(q, pl, g, scores, max_pools, nullptr, lr, T, s);
-        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr, kv_headsplit() ? 1 : 0);
         ck_launch("qsa_select_lanes");
         return;
     }
 #endif
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr, kv_headsplit() ? 1 : 0);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
@@ -1568,20 +1589,44 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
 #if !FNX_HIP
     if (!qsa_v1()) {
         qsa_score_rows(q, pl, g, scores, max_pools, pos0, LaneRows{}, T, s);
-        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+        k_idx_select_v2<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, kv_headsplit() ? 1 : 0);
         ck_launch("qsa");
         return;
     }
 #endif
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{}, kv_headsplit() ? 1 : 0);
     ck_launch("qsa");
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
 size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 int attn_rows() { return ATT_ROWS; }
-int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
+int kv_rows_per_card(int n_ctx) {
+    return kv_headsplit() ? n_ctx + 4 : (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4;
+}
+
+namespace {
+void attn_launch_part(const float* qg, const __half* kc, const __half* vc, const KvPages& g, float* acc, AttPart* mz, const int* pos0,
+                      const int* cells, const int* n_cells, int card, LaneRows lr, int T, cudaStream_t s) {
+    const int nkv = g.nkv > 0 ? g.nkv : NKVH;
+    const int kv0 = g.hs ? g.kv0 : 0;
+    if (attn_vec() && g.q8)
+        k_attn_part_vec<<<dim3(ATT_SPLITS, T, nkv), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, nkv, kv0, pos0, cells, n_cells, card, lr);
+    else
+        k_attn_part<<<dim3(ATT_SPLITS, T, nkv), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, nkv, kv0, pos0, cells, n_cells, card, lr);
+}
+void attn_launch_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* acc, AttPart* mz,
+                        float* part, const KvPages& g, cudaStream_t s) {
+    if (g.hs) {
+        k_attn_own<<<dim3(ATT_OWN, T), HD, 0, s>>>(qg, acc, mz, out, ar.card);
+        return;
+    }
+    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+}
+}  // namespace
 
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
           int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
@@ -1593,14 +1638,8 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    if (attn_vec() && g.q8)
-        k_attn_part_vec<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card,
-                                                                LaneRows{});
-    else
-        k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
-    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
-    else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    attn_launch_part(qg, kc, vc, g, acc, mz, pos0, cells, n_cells, ar.card, LaneRows{}, T, s);
+    attn_launch_finish(qg, out, ar, tag, call, T, acc, mz, part, g, s);
     ck_launch("attn");
 }
 
@@ -1609,14 +1648,8 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
-    if (attn_vec() && g.q8)
-        k_attn_part_vec<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                               reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                               NKVH, 0, nullptr, cells, n_cells, card, lr);
-    else
-        k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                           reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                           NKVH, 0, nullptr, cells, n_cells, card, lr);
+    attn_launch_part(qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, nullptr, cells,
+                     n_cells, card, lr, T, (cudaStream_t) st);
     ck_launch("attn lanes");
 }
 
@@ -1625,9 +1658,9 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(scratch, mz, part);
-    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
-    else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    KvPages g;
+    g.hs = kv_headsplit() ? 1 : 0;
+    attn_launch_finish(qg, out, ar, tag, call, T, scratch, mz, part, g, s);
     ck_launch("attn finish");
 }
 
@@ -1649,13 +1682,13 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
             cudaGetLastError();
             attr[dev] = true;
         }
-        k_pf_attn_i8<<<dim3(T, NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
+        k_pf_attn_i8<<<dim3(T, g.nkv > 0 ? g.nkv : NKVH), AI_THREADS, sizeof(AiSmem), (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0,
                                                                                        cells, n_cells, card, C, r0, part);
         ck_launch("attn_prompt (int8)");
         return;
     }
 #endif
-    k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
+    k_pf_attn<<<dim3(T, g.nkv > 0 ? g.nkv : NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
                                                                          reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
                                                                          card, C, r0, part);
     ck_launch("attn_prompt");
@@ -1664,6 +1697,11 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st) {
     k_pf_attn_merge<<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
     ck_launch("attn_prompt_merge");
+}
+
+void attn_prompt_local(const float* own, const float* qg, float* out, int C, int card, void* st) {
+    k_pf_attn_local<<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, qg, out, C, card);
+    ck_launch("attn_prompt_local");
 }
 
 #endif
@@ -1893,18 +1931,20 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
 
 namespace fnx {
 namespace {
-// row t (block y) of the window, if its position's block is this card's: both KV heads to the local index
+// row t (block y) of the window, if its position's block is this card's: both KV heads to the local index.
+// Head split (g.hs): every card writes every position, and only its g.nkv heads, at local row p.
 __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
-    if (kv_card(j) != card) return;
-    const int r = kv_local_block(j) * 4 + p % 4;
+    if (!g.hs && kv_card(j) != card) return;
+    const int r = g.hs ? p : kv_local_block(j) * 4 + p % 4;
+    const int nkv = g.nkv > 0 ? g.nkv : NKVH, src0 = (g.hs ? g.kv0 : 0) * HD, n = nkv * HD;
     if (g.q8) {
         // a warp's 32 elements are one group: d = max |x| / 127, q = round(x / d) (llama.cpp's q8_0)
         static_assert(KV8_GROUP == 32, "a group per warp");
         int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
         const size_t at = kvq_row(g, r), sc = kvq_scale(g, r);
-        for (int e = threadIdx.x; e < NKVH * HD; e += blockDim.x) {
-            const float x[2] = {k[(size_t) t * NKVH * HD + e], v[(size_t) t * NKVH * HD + e]};
+        for (int e = threadIdx.x; e < n; e += blockDim.x) {
+            const float x[2] = {k[(size_t) t * NKVH * HD + src0 + e], v[(size_t) t * NKVH * HD + src0 + e]};
 #pragma unroll
             for (int w = 0; w < 2; ++w) {
                 const float d = wmax(fabsf(x[w])) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
@@ -1915,9 +1955,9 @@ __global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* 
         return;
     }
     const size_t at = kvp_row(g, r);
-    for (int e = threadIdx.x; e < NKVH * HD; e += blockDim.x) {
-        kc[at + e] = __float2half_rn(k[(size_t) t * NKVH * HD + e]);
-        vc[at + e] = __float2half_rn(v[(size_t) t * NKVH * HD + e]);
+    for (int e = threadIdx.x; e < n; e += blockDim.x) {
+        kc[at + e] = __float2half_rn(k[(size_t) t * NKVH * HD + src0 + e]);
+        vc[at + e] = __float2half_rn(v[(size_t) t * NKVH * HD + src0 + e]);
     }
 }
 
@@ -1943,17 +1983,22 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     } else {
         x = v[(size_t) t * NKVH * HD + e];
     }
-    if (kv_card(j) != card) return;
-    const int r = kv_local_block(j) * 4 + p % 4;
+    if (g.hs) {
+        if (kh < g.kv0 || kh >= g.kv0 + g.nkv) return;
+    } else if (kv_card(j) != card) {
+        return;
+    }
+    const int r = g.hs ? p : kv_local_block(j) * 4 + p % 4;
+    const int dst = g.hs ? (kh - g.kv0) * HD + i : e;
     __half* cache = is_k ? kc : vc;
     if (g.q8) {
         static_assert(KV8_GROUP == 32 && HD % 32 == 0, "a group per warp");
         const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
-        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
-        if ((e & 31) == 0) cache[kvq_scale(g, r) + e / KV8_GROUP] = __float2half_rn(d);
+        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + dst] = (int8_t) roundf(x * id);
+        if ((dst & 31) == 0) cache[kvq_scale(g, r) + dst / KV8_GROUP] = __float2half_rn(d);
         return;
     }
-    cache[kvp_row(g, r) + e] = __float2half_rn(x);
+    cache[kvp_row(g, r) + dst] = __float2half_rn(x);
 }
 }  // namespace
 namespace {
@@ -2105,6 +2150,25 @@ bool kv_q8() {
         return !s || !std::strcmp(s, "1");
     }();
     return q8;
+}
+// FNX_KV_HEADSPLIT=1: K/V by KV head. Unset or 0: the position split. Read once, before any graph capture.
+bool kv_headsplit() {
+    static const bool hs = [] {
+        const char* s = std::getenv("FNX_KV_HEADSPLIT");
+        if (s && std::strcmp(s, "0") && std::strcmp(s, "1"))
+            throw std::runtime_error(std::string("FNX_KV_HEADSPLIT: 0 or 1, not '") + s + "'");
+        const bool on = s && !std::strcmp(s, "1");
+        if (!on) return false;
+#if FNX_27B
+        throw std::runtime_error("FNX_KV_HEADSPLIT=1 is not supported on the 27B build");
+#endif
+        if (NCARD != 2)
+            throw std::runtime_error("FNX_KV_HEADSPLIT=1 needs a two-card build (this binary has " + std::to_string(NCARD) + " cards)");
+        if (NKVH % NCARD)
+            throw std::runtime_error("FNX_KV_HEADSPLIT=1 needs NKVH divisible by the card count");
+        return true;
+    }();
+    return hs;
 }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,

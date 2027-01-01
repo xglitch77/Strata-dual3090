@@ -150,6 +150,10 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 - `FNX_CKPT_MIN` (default **256**; `0` restores the old behaviour) skips the last-turn checkpoint on shorter prompts, avoiding an extra prefill split and a recurrent-state copy. Multi-turn caching for prompts of 256 tokens and longer is unchanged.
 - Dec 31, 2026, back-to-back short prompts with the GPUs at P0: time to first token **45.2 ms** (was 120.1 ms). Full table: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+### 9. Vectorized decode attention and short-first admission
+- The 1M configs set `FNX_ATTN_VEC=1`. Decode gathers int8 K/V as 16-byte copies. The engine default stays off. On this dual 3090 setup, greedy output matched the scalar kernel, and long-context decode rose from about 308 to 315 tok/s at ~10.7K and from about 231 to 239 tok/s at ~63K. Short-prompt decode, short TTFT, prefill time and free VRAM were unchanged.
+- `Start-StrataDual-1M.ps1` sets `STRATA_ADMIT_SHORT_FIRST=256`. With two 20K-token prefills queued, a short request's TTFT went from 6174 ms to 704 ms. A single long prefill was unchanged, with no VRAM cost and identical output.
+
 ---
 
 ## 🔧 Knobs (environment variables in the run config)
@@ -166,6 +170,8 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 | `FNX_SHORT_PF_MAX` | unset (128) | Prompt segments of at most this many tokens use the graph-captured window path. `0` disables it. |
 | `FNX_CKPT_MIN` | unset (256) | Last-turn checkpoints are skipped when the boundary is below this token index. `0` restores the old behaviour. |
 | `FNX_PF_TIMING` | unset | `1` logs prefill and session-read timing to stderr. |
+| `FNX_ATTN_VEC` | `1` in the 1M configs | Decode int8 K/V attention uses 16-byte loads. Engine default is off. Dual 3090 A/B: greedy output identical; decode about +2–3% at ~10.7K and +3–4% at ~63K. |
+| `STRATA_ADMIT_SHORT_FIRST` | `256` (1M launcher) | A new prompt of at most 256 tokens goes before longer queued prefills. Server default is off. With two 20K prefills queued, a short request's TTFT went from 6174 ms to 704 ms. |
 
 ---
 

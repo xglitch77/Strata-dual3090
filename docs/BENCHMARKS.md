@@ -28,6 +28,23 @@ Greedy outputs were **4/4 bit-exact** (content and reasoning) against the previo
 
 After about 4 s idle both 3090s drop to **P8** (210 MHz core / 405 MHz memory). That adds roughly **250 ms** to the next request. It is driver power-state behaviour and is unchanged by this path. Users who want the cards held in a higher P-state can set the NVIDIA "Prefer maximum performance" power setting, at the cost of idle power. That setting is not the default.
 
+## 0b. Dual 3090 A/B: FNX_ATTN_VEC and STRATA_ADMIT_SHORT_FIRST
+
+Windows 11, CUDA 13.3, sm_86, Qwen4-35B-A3B UD-Q6_K, 1M context, int8 K/V, MTP `--spec 4`. Greedy output with `FNX_ATTN_VEC=1` was byte-identical to the flag off on the 128-token fingerprint, the ~10.7K reply and decode, and the ~63K decode. No crashes.
+
+| Case | Flag off | `FNX_ATTN_VEC=1` |
+|---|---:|---:|
+| Decode at ~10.7K context | ~308 tok/s | **~315 tok/s** (+2–3%) |
+| Decode at ~63K context | ~231 tok/s | **~239 tok/s** (+3–4%) |
+| Short-prompt decode | ~332 tok/s | ~332 tok/s |
+| Short TTFT | ~51 ms | ~51 ms |
+| ~10.7K prefill | ~1.86 s | ~1.86 s |
+| Free VRAM after load | ~282 / 915 MiB | ~282 / 915 MiB |
+
+The 1M configs now set `FNX_ATTN_VEC=1`. The engine default stays off. Method and the bit-exact argument: [experiments/FNX_ATTN_VEC.md](experiments/FNX_ATTN_VEC.md).
+
+`STRATA_ADMIT_SHORT_FIRST=256` is set by `Start-StrataDual-1M.ps1`. With two 20K-token prefills queued, a short request's TTFT went from **6174 ms** to **704 ms**. A single long prefill was unchanged. No VRAM cost, identical output.
+
 ## 0. Dec 29, 2026: UD-Q6_K vs UD-Q6_K_XL, batch 2, GPU vision
 
 2 × RTX 3090, +250 MHz memory, 1M context, int8 K/V, MTP K=4, greedy, thinking off, 256 output tokens.

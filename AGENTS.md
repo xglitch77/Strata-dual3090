@@ -173,6 +173,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-Strata
 | `FNX_EXPERT_RAM_GIB` | `off` | GiB or `off` | `off` = every routed expert in VRAM. |
 | `FNX_EXPERT_PROFILE` | not set | path | Only read when the expert RAM cache is on. Not needed here. |
 | `FNX_PF_ROWS` | `2048` | multiple of 16, 16–8192 | Prefill chunk rows. **Keep 2048** with 1M. |
+| `FNX_ATTN_VEC` | `1` in the 1M JSON | `0`, `1` | `1` = 16-byte int8 K/V loads in decode attention. Engine default is off. The 1M configs turn it on. |
 | `FNX_PF_QSA_ROWS` | not set | positive multiple of 16 | QSA prefill score buffer rows. Only matters if you change `FNX_PF_ROWS`. |
 | `FNX_QSA_V1` | not set | `1` | Old QSA decode kernels. Same output, slower at long context. |
 | `FNX_QSA_DENSE` | not set | `1` | Skips the QSA selection (every position kept). Not tested in this build; leave it unset. |
@@ -182,6 +183,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\strata\launch\Stop-Strata
 | `FNX_CKPT_MIN` | not set (=256) | `0` or a token index | Last-turn checkpoints below this index are skipped. `0` restores the old behaviour. |
 | `FNX_PF_TIMING` | not set | `1` | Logs short-window prefill time and a session-read breakdown. |
 | `CUDA_VISIBLE_DEVICES` | `0,1` (launcher) | | Both 3090s, in bus order. |
+| `STRATA_ADMIT_SHORT_FIRST` | `256` (1M launcher) | token count | Server option, read at import. A new prompt of at most this many tokens goes before longer queued prefills. Server default is 0. |
 
 ## What not to do
 - Don't run two servers on port 8090. The launcher checks `/v1/models` first.

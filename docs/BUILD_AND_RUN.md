@@ -189,7 +189,7 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
            "--draft-vocab", "C:/strata/models/mtp-rt-sfnx-1207/draft_vocab.bin",
            "--max-context", "1048576", "--spec", "4",
            "--conversation-cache-mib", "16384", "--batch", "2", "--vision"],
-  "env": { "FNX_MTP_EXPERTS": "q4_0", "FNX_ARENA": "0", "FNX_EXPERT_RAM_GIB": "off", "FNX_PF_ROWS": "2048" },
+  "env": { "FNX_MTP_EXPERTS": "q4_0", "FNX_ARENA": "0", "FNX_EXPERT_RAM_GIB": "off", "FNX_PF_ROWS": "2048", "FNX_ATTN_VEC": "1" },
   "cwd": "C:/strata/runs",
   "model_name": "qwen4-35b-a3b-q6kxl-dual3090-1m",
   "log": "C:/strata/runs/dual-q6-1m.log",
@@ -211,6 +211,8 @@ copy C:\strata\src\contrib\reb-dual3090\Stop-StrataDual.ps1 C:\strata\launch\
 - `--batch 2`: two slots, about 64 MiB extra per card. A second request can run without evicting the first conversation's cache. `--batch 1` is fine if you need that VRAM back.
 - `reasoning_effort`: the default thinking level when a client doesn't send one.
 - `reasoning_loop_recovery`: `"wrap"` is set in this 1M config, and in the other dual Qwen4 templates in `contrib/reb-dual3090/`. Qwen4 long-context thinking-block loop detection and this mode are included, ported from upstream PRs #8215, #9411, and #9103. When the thinking repeats whole passages, the server closes it with a short wrap-up on the same KV prefix and lets the answer continue. Thinking that does not repeat is not cut.
+- `FNX_ATTN_VEC`: **1** in the 1M configs. Decode uses the 16-byte int8 K/V attention kernel. The engine default stays off, so other setups are unchanged. Set `0` in the JSON to restore the scalar kernel. Measured effect: [docs/experiments/FNX_ATTN_VEC.md](experiments/FNX_ATTN_VEC.md).
+- `Start-StrataDual-1M.ps1` sets `STRATA_ADMIT_SHORT_FIRST=256` before the server starts. A new prompt of at most 256 tokens is admitted before longer queued prefills. The server default stays off.
 - Short-prompt knobs (engine defaults; they do not need to be in the JSON):
   - `FNX_SHORT_PF_MAX` (default **128**): a prompt segment of at most this many tokens is read with the CUDA-graph `window()` + `draft()` path in 16-row chunks. Set `0` to disable and always use the batched prefill path. DFlash-2 mode and graph warmup skip this path.
   - `FNX_CKPT_MIN` (default **256**): the last-turn checkpoint is taken only when that message boundary is at token index ≥ this value. Shorter prompts skip the extra prefill split and the recurrent-state copy. Set `0` to restore the old behaviour (checkpoint every last turn). Multi-turn caching for prompts of 256 tokens and longer is unchanged.

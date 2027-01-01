@@ -2,7 +2,7 @@
 
 Engine default: off. Unset or `0`, the two-card engine keeps the existing position split. `FNX_KV_HEADSPLIT=1` turns the head split on. The flag is read once at engine start. Restart the server after changing it. CUDA graphs capture whichever layout was selected at warmup.
 
-The dual RTX 3090 1M configs do **not** set this flag. Leave it unset until the A/B below has been run on the cards.
+The dual RTX 3090 1M configs (`contrib/reb-dual3090/dual-q6-1m-vision.json` and the CPU / XL fallbacks) set `FNX_KV_HEADSPLIT=1`. Other setups stay on the position split unless they set the flag.
 
 ## What it changes
 
@@ -108,13 +108,32 @@ Prefill drops one attention-partial exchange per full-attention layer per chunk.
 | `k_kv_append` | 24 | 0 | 0 |
 | `k_attn_prep_append` | 32 | 128 B | 0 |
 
-This VM has no RTX 3090, so the Windows A/B below is the runtime check.
+## Measured A/B (dual RTX 3090)
+
+Windows 11, CUDA 13.3, sm_86, Qwen4-35B-A3B UD-Q6_K, 1M context, int8 K/V, MTP `--spec 4`, `--batch 2`, `FNX_ATTN_VEC=1`, `STRATA_ADMIT_SHORT_FIRST=256`.
+
+The run was back to back: flag off, then on, then off again. Decode values are the median of 3. No crashes.
+
+| Case | Flag off (two runs) | `FNX_KV_HEADSPLIT=1` |
+|---|---:|---:|
+| Short decode | 292.8 / 308.7 tok/s | **314.5 tok/s** |
+| Decode at ~10.7K | 279.1 / 291.5 tok/s | **313.4 tok/s** |
+| Decode at ~63K | 204.5 / 219.5 tok/s | **235.3 tok/s** |
+| ~10.7K prefill | 2084 / 2000 ms | **1887 ms** |
+| ~63K prefill | 11803 / 11383 ms | **10822 ms** |
+| GPU0 VRAM | | about 2 MiB change |
+
+That is about **+5% / +10% / +11%** decode and **7–8%** faster prefill.
+
+Greedy text is not bit-exact. It diverges within the first 12–150 characters because of the softmax reduction order. Answers stayed coherent on a coding prompt, a ~10.7K completion, ~63K long-context answers, and a vision description. Flag-off output stayed byte-identical to the previous build.
+
+The 1M configs now set `FNX_KV_HEADSPLIT=1`. The engine default stays off when the variable is unset.
 
 ## PowerShell A/B (Windows 11, dual RTX 3090)
 
 Rebuild `strata-split-2.exe` after pulling this change (`contrib\reb-dual3090\build_split.bat`). Stop any server on port 8090 first. Keep the rest of the 1M config as it is (`FNX_PF_ROWS=2048`, int8 K/V, `FNX_ATTN_VEC=1`, GPU vision, `--spec 4`, `--batch 2`). Do not set `FNX_KV8=0`.
 
-The shipped 1M JSON does not set `FNX_KV_HEADSPLIT`. The server copies config `env` over the process environment. For run A, leave the flag unset or set `"0"`. For run B, set `"FNX_KV_HEADSPLIT": "1"`. Compare the two JSON replies, the engine-log decode tok/s lines, and free VRAM.
+The shipped 1M JSON sets `FNX_KV_HEADSPLIT=1`, and the server copies config `env` over the process environment. For run A, set `"FNX_KV_HEADSPLIT": "0"` in `runs\dual-q6-1m-vision.json`. For run B, set it back to `"1"`. Compare the two JSON replies, the engine-log decode tok/s lines, and free VRAM.
 
 ```powershell
 $root = if ($env:STRATA_ROOT) { $env:STRATA_ROOT } else { 'C:\strata' }
@@ -205,7 +224,7 @@ Record, for A and for B:
 - prefill time or tok/s at ~10.7K
 - `nvidia-smi` free MiB on each card after load (must stay at least 200 MB; expect a 0 MiB pool delta)
 
-The short Fibonacci prompt is the existing smoke check (`0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89`). After the A/B, copy `contrib\reb-dual3090\dual-q6-1m-vision.json` back over `runs\dual-q6-1m-vision.json` so the shipped default (flag unset) is restored.
+The short Fibonacci prompt is the existing smoke check (`0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89`). After the A/B, copy `contrib\reb-dual3090\dual-q6-1m-vision.json` back over `runs\dual-q6-1m-vision.json` so the shipped default (`FNX_KV_HEADSPLIT=1`) is restored.
 
 Also exercise, with the flag on: a vision prompt, a `--batch 2` pair of requests, a conversation-cache restore of a long prefix, and an MTP `--spec 4` decode. Any hang, ring timeout, or garbage text means leave the flag off and report it.
 
@@ -213,6 +232,6 @@ Also exercise, with the flag on: a vision prompt, a `--batch 2` pair of requests
 
 - Reduction order changes, so greedy text may differ. That is expected; silent NaNs or a ring timeout are not.
 - A conversation parked under one layout must not be restored under the other. Restart after changing the flag.
-- Head-split decode walks about twice as many positions per card (all selected positions, one KV head) as the position split (half the positions, two KV heads). Bytes read per card stay similar; the merge latency goes away. Net tok/s is for the A/B to measure.
+- Head-split decode walks about twice as many positions per card (all selected positions, one KV head) as the position split (half the positions, two KV heads). Bytes read per card stay similar; the merge latency goes away. The measured dual 3090 gain is the table above.
 - `k_attn_own` and `k_pf_attn_local` are new. They use the same HD-thread combine as the existing local/merge kernels.
 - CUDA graphs: set the flag before the process starts.

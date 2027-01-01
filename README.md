@@ -154,6 +154,9 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 - The 1M configs set `FNX_ATTN_VEC=1`. Decode gathers int8 K/V as 16-byte copies. The engine default stays off. On this dual 3090 setup, greedy output matched the scalar kernel, and long-context decode rose from about 308 to 315 tok/s at ~10.7K and from about 231 to 239 tok/s at ~63K. Short-prompt decode, short TTFT, prefill time and free VRAM were unchanged.
 - `Start-StrataDual-1M.ps1` sets `STRATA_ADMIT_SHORT_FIRST=256`. With two 20K-token prefills queued, a short request's TTFT went from 6174 ms to 704 ms. A single long prefill was unchanged, with no VRAM cost and identical output.
 
+### 10. K/V cache split by head
+- The 1M configs set `FNX_KV_HEADSPLIT=1`. Each card holds one KV head for every position, and the full-attention merge is skipped. The engine default stays off. Dual 3090 A/B with `FNX_ATTN_VEC=1`: decode about +5% / +10% / +11% at short / ~10.7K / ~63K, prefill 7–8% faster, GPU0 VRAM within about 2 MiB. Greedy text is not byte-identical to the position split; answers stayed coherent. Details: [docs/experiments/FNX_KV_HEADSPLIT.md](docs/experiments/FNX_KV_HEADSPLIT.md).
+
 ---
 
 ## 🔧 Knobs (environment variables in the run config)
@@ -171,6 +174,7 @@ Qwen4 attends to a selected subset of past positions (QSA). At long context the 
 | `FNX_CKPT_MIN` | unset (256) | Last-turn checkpoints are skipped when the boundary is below this token index. `0` restores the old behaviour. |
 | `FNX_PF_TIMING` | unset | `1` logs prefill and session-read timing to stderr. |
 | `FNX_ATTN_VEC` | `1` in the 1M configs | Decode int8 K/V attention uses 16-byte loads. Engine default is off. Dual 3090 A/B: greedy output identical; decode about +2–3% at ~10.7K and +3–4% at ~63K. |
+| `FNX_KV_HEADSPLIT` | `1` in the 1M configs | K/V cache split by KV head. Engine default is off. Dual 3090 A/B: decode about +5% / +10% / +11%; prefill 7–8% faster; greedy text not byte-identical. |
 | `STRATA_ADMIT_SHORT_FIRST` | `256` (1M launcher) | A new prompt of at most 256 tokens goes before longer queued prefills. Server default is off. With two 20K prefills queued, a short request's TTFT went from 6174 ms to 704 ms. |
 
 ---
